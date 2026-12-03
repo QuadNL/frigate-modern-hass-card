@@ -1517,6 +1517,7 @@ class FrigateModernHassCard extends HTMLElement {
       this._holdFrame(slot, frame);
     }
     this._dbg(`single view ${entity}: starting the Home Assistant HLS player`);
+    if (this._config.live_provider === 'go2rtc') this._liveSrc = { entity, src: 'HA stream' };
     this._mountHaPlayer(slot, entity, stateObj);
   }
 
@@ -1543,10 +1544,11 @@ class FrigateModernHassCard extends HTMLElement {
     // A configured stream comes first. If go2rtc does not know it, fall back to
     // the stream named after the camera, which is what the card always played.
     const chosen = this._streamFor(entity, 'single');
+    this._liveSrc = null; // what actually plays, for the stream picker
     if (chosen.src !== cam) {
       this._dbg(`single view ${entity}: stream "${chosen.label}" (${chosen.src}), ${chosen.why}`);
       const r = await this._tryGo2rtcSrc(slot, token, clientId, chosen.src);
-      if (r.ok) { if (this._engineSeq === token) this._renderStreamCtrl(); return true; }
+      if (r.ok) { if (this._engineSeq === token) { this._liveSrc = { entity, src: chosen.src }; this._renderStreamCtrl(); } return true; }
       if (this._engineSeq !== token) return true;
       // The socket was refused on every route: go2rtc has no stream by that
       // name. Remember it, so it is skipped for as long as the card is open.
@@ -1561,7 +1563,7 @@ class FrigateModernHassCard extends HTMLElement {
       return false;
     }
     const r = await this._tryGo2rtcSrc(slot, token, clientId, cam);
-    if (r.ok) { if (this._engineSeq === token) this._renderStreamCtrl(); return true; }
+    if (r.ok) { if (this._engineSeq === token) { this._liveSrc = { entity, src: cam }; this._renderStreamCtrl(); } return true; }
     if (this._engineSeq !== token) return true;
     if (r.routeWorks) return false;
     // Every route refused the connection while others work, so go2rtc does not
@@ -2152,9 +2154,18 @@ class FrigateModernHassCard extends HTMLElement {
       const gone = missing?.has(streams[l]) ? ' (unavailable)' : '';
       return `<option value="${esc(l)}" ${l === pinned ? 'selected' : ''}>${esc(l)}${gone}</option>`;
     }).join('');
-    const autoLbl = auto.label ? `Auto · ${esc(auto.label)}` : 'Auto';
-    return `<select class="tool tool-sel" id="sc-stream" title="Live stream for this camera on this device">
-      <option value="" ${pinned ? '' : 'selected'}>${autoLbl}</option>${opts}</select>`;
+    // A stream that did not play is replaced by the camera's own. Say so on the
+    // selected entry, or the picker names a stream that is not on screen.
+    const live = this._liveSrc?.entity === entity ? this._liveSrc.src : null;
+    const wanted = pinned ? streams[pinned] : auto.src;
+    const onScreen = live && live !== wanted
+      ? ` → ${esc(Object.keys(streams).find(l => streams[l] === live) || live)}` : '';
+    const autoLbl = (auto.label ? `Auto · ${esc(auto.label)}` : 'Auto') + (pinned ? '' : onScreen);
+    const optsMarked = pinned && onScreen
+      ? opts.replace(`value="${esc(pinned)}" selected>${esc(pinned)}`, `value="${esc(pinned)}" selected>${esc(pinned)}${onScreen}`)
+      : opts;
+    return `<select class="tool tool-sel" id="sc-stream" title="${onScreen ? 'The chosen stream did not play; the camera stream is shown instead' : 'Live stream for this camera on this device'}">
+      <option value="" ${pinned ? '' : 'selected'}>${autoLbl}</option>${optsMarked}</select>`;
   }
   _pickStream(label) {
     const entity = this._activeCam?.entity; if (!entity) return;
