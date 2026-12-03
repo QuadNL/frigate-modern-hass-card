@@ -72,7 +72,7 @@ default_view: single     # or 'grid'
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `camera_entity` | string | none | Single camera entity (shorthand) |
-| `cameras` | list | none | List of `{entity, name, span, color}` objects. `span` makes a camera occupy several tiles, `color` (hex, e.g. `'#e6a700'`) sets its colour on the grid view timeline |
+| `cameras` | list | none | List of `{entity, name, span, color, streams, stream_selection}` objects. `span` makes a camera occupy several tiles, `color` (hex, e.g. `'#e6a700'`) sets its colour on the grid view timeline. `streams` and `stream_selection` choose its go2rtc stream, see [Choosing the stream](#choosing-the-stream) |
 | `title` | string | none | Card title |
 | `subtitle` | string | none | Card subtitle |
 | `default_view` | string | `single` | `single` or `grid` |
@@ -92,6 +92,7 @@ default_view: single     # or 'grid'
 | `events_collapsed` | boolean | `false` | Start with the events panel hidden, giving the cameras the full width |
 | `live_provider` | string | `hls` | Live view source: `hls` (Home Assistant stream) or `go2rtc` |
 | `go2rtc_mode` | string | `mse` | go2rtc transport: `mse`, `webrtc`, or `auto` |
+| `stream_selection` | object | none | Which of a camera's `streams` to play where: `default`, `grid`, `mobile`, `mobile_grid`. See [Choosing the stream](#choosing-the-stream) |
 | `debug` | boolean | `false` | Log to the browser console why the live view picked what it picked |
 
 ### Grid layout
@@ -193,6 +194,65 @@ down with it.
 live_provider: go2rtc
 go2rtc_mode: webrtc   # only worth trying on a local network
 ```
+
+### Choosing the stream
+
+By default the card plays the go2rtc stream named after the Frigate camera. If
+Frigate's go2rtc has more than one stream for a camera, for example the main
+stream, the camera's substream and a lighter one transcoded for phones, you can
+list them per camera and pick which one plays where.
+
+```yaml
+type: custom:frigate-modern-hass-card
+live_provider: go2rtc
+default_view: grid
+cameras:
+  - entity: camera.front_door
+    streams:              # label: go2rtc stream name
+      Main: front_door
+      Sub: front_door_sub
+      Mobile: front_door_mobile
+  - entity: camera.garden
+    streams:
+      Main: garden
+      Sub: garden_sub
+stream_selection:         # labels from the streams above
+  default: Main           # single view
+  grid: Sub               # grid tiles
+  mobile: Mobile          # single view on a phone
+  mobile_grid: Sub        # grid on a phone (optional, falls back to grid)
+```
+
+The names are the ones under `go2rtc: streams:` in your Frigate config, the
+same ones Frigate's `live: streams:` refers to. The labels are yours.
+
+**Where each one applies.** "Phone" means the card is phone-sized, the same test
+that stacks the grid on a phone. Each place tries its own setting first and
+falls back to the next one:
+
+| Place | Tries, in order |
+| --- | --- |
+| Single view | `default` |
+| Grid tile | `grid`, `default` |
+| Single view on a phone | `mobile`, `default` |
+| Grid tile on a phone | `mobile_grid`, `grid`, `mobile`, `default` |
+
+A label the camera does not have is skipped. If none match, the first stream in
+the camera's list plays. A camera can override any of them with its own
+`stream_selection`.
+
+**Picking a stream by hand.** When the camera lists two or more streams, the
+single view shows a stream picker. A stream picked there is remembered on that
+device only, like the stream choice in Frigate's own UI: your phone and your
+desktop keep their own. **Auto** goes back to `stream_selection` and shows which
+stream it chose. The picker only affects the single view; grid tiles always
+follow `stream_selection`, so a closer look at one camera does not turn every
+tile into a full-resolution stream.
+
+**If a stream is missing.** When go2rtc has no stream by a configured name, the
+card plays the camera's own stream instead and skips the missing one for as
+long as the card is open. Picking it by hand tries it again. Cameras without
+`streams` behave exactly as before.
 
 ## Requirements
 

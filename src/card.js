@@ -1,6 +1,7 @@
 // card.js — main FrigateModernHassCard custom element
 import { VERSION, CARD_TAG, DAY, DEFAULT_ROTATE_S, ICONS, cap, parseWs,
-         labelColor, camSolid, isHex, REC_NEUTRAL, REC_GROUP, MIN_TILE_PX, PHONE_PX, PHONE_MIN_TILE_PX, normSpan, findLayout, mkCamState, camDisplayName } from './constants.js';
+         labelColor, camSolid, isHex, REC_NEUTRAL, REC_GROUP, MIN_TILE_PX, PHONE_PX, PHONE_MIN_TILE_PX, normSpan, findLayout, mkCamState, camDisplayName,
+         normStreams, normStreamSel, pickStream } from './constants.js';
 import { STYLES } from './styles.js';
 
 export class FrigateModernHassCard extends HTMLElement {
@@ -37,9 +38,11 @@ export class FrigateModernHassCard extends HTMLElement {
   setConfig(config) {
     let cameras;
     if (config.cameras && Array.isArray(config.cameras) && config.cameras.length)
-      cameras = config.cameras.map(c => ({ entity:c.entity, name:c.name||null, span:normSpan(c.span), color: isHex(c.color) ? c.color : null }));
+      cameras = config.cameras.map(c => ({ entity:c.entity, name:c.name||null, span:normSpan(c.span), color: isHex(c.color) ? c.color : null,
+        streams: normStreams(c.streams), stream_selection: normStreamSel(c.stream_selection) }));
     else if (config.camera_entity)
-      cameras = [{ entity:config.camera_entity, name:config.title||null, span:normSpan() }];
+      cameras = [{ entity:config.camera_entity, name:config.title||null, span:normSpan(),
+        streams: normStreams(config.streams), stream_selection: null }];
     else throw new Error('camera_entity or cameras[] required');
 
     this._config = {
@@ -92,6 +95,10 @@ export class FrigateModernHassCard extends HTMLElement {
       // for local setups that want the lowest possible latency; 'auto' leaves
       // the choice to the player (it tries WebRTC first).
       go2rtc_mode: ['auto','webrtc','mse'].includes(config.go2rtc_mode) ? config.go2rtc_mode : 'mse',
+      // Which of a camera's go2rtc streams to play where, by label: default
+      // (single view), grid, mobile and mobile_grid (phone-sized card). Only
+      // used for cameras that list their streams; see pickStream().
+      stream_selection: normStreamSel(config.stream_selection),
     };
     this._browseOpen = this._config.browse_expanded;
     this._eventsCollapsed = this._config.events_collapsed;
@@ -298,6 +305,7 @@ export class FrigateModernHassCard extends HTMLElement {
       this._holdFrame(slot, frame);
     }
     this._dbg(`single view ${entity}: starting the Home Assistant HLS player`);
+    if (this._config.live_provider === 'go2rtc') this._liveSrc = { entity, src: 'HA stream' };
     this._mountHaPlayer(slot, entity, stateObj);
   }
 
@@ -319,36 +327,62 @@ export class FrigateModernHassCard extends HTMLElement {
       this._dbg('no go2rtc: this camera has no Frigate instance/name yet', { clientId, cam });
       return false;
     }
+    const entity = this._activeCam?.entity;
+    const cache = this._camCache[entity];
+    // A configured stream comes first. If go2rtc does not know it, fall back to
+    // the stream named after the camera, which is what the card always played.
+    const chosen = this._streamFor(entity, 'single');
+    this._liveSrc = null; // what actually plays, for the stream picker
+    if (chosen.src !== cam) {
+      this._dbg(`single view ${entity}: stream "${chosen.label}" (${chosen.src}), ${chosen.why}`);
+      const r = await this._tryGo2rtcSrc(slot, token, clientId, chosen.src);
+      if (r.ok) { if (this._engineSeq === token) { this._liveSrc = { entity, src: chosen.src }; this._renderStreamCtrl(); } return true; }
+      if (this._engineSeq !== token) return true;
+      // The socket was refused on every route: go2rtc has no stream by that
+      // name. Remember it, so it is skipped for as long as the card is open.
+      if (!r.routeWorks) this._markMissing(entity, chosen.src);
+      this._dbg(`stream ${chosen.src} did not play, falling back to ${cam}`);
+    }
     // A camera Frigate does not publish to go2rtc closes the socket at once. Once
     // is enough to learn that: without this, every switch back to that camera
     // spent four seconds waiting for a connection that is never coming.
-    const cache = this._camCache[this._activeCam?.entity];
     if (cache?.noGo2rtc) {
       this._dbg(cam, 'has no go2rtc stream, going straight to the Home Assistant stream');
       return false;
     }
-    const paths = this._go2rtcPaths(clientId, cam);
-    for (const path of paths) {
-      let r = await this._tryGo2rtcPath(slot, token, path);
-      if (this._engineSeq !== token) return true; // superseded, nothing to do
-      if (r.ok) { this._go2rtcPath = path; return true; } // remember what worked
-      // The browser accepted the codec and then could not decode it. Ask for the
-      // same stream without H.265 before giving up on go2rtc entirely.
-      if (r.mediaError) {
-        this._dbg('decode failed, asking go2rtc for H.264 instead:', r.mediaError);
-        r = await this._tryGo2rtcPath(slot, token, path, { noHevc: true });
-        if (this._engineSeq !== token) return true;
-        if (r.ok) { this._go2rtcPath = path; return true; }
-      }
-      // The socket opened but the stream never played: this proxy route is
-      // fine, so the other one won't help. Go straight to the HLS fallback.
-      if (r.routeWorks) return false;
-    }
+    const r = await this._tryGo2rtcSrc(slot, token, clientId, cam);
+    if (r.ok) { if (this._engineSeq === token) { this._liveSrc = { entity, src: cam }; this._renderStreamCtrl(); } return true; }
+    if (this._engineSeq !== token) return true;
+    if (r.routeWorks) return false;
     // Every route refused the connection while others work, so go2rtc does not
     // carry this camera. Remember it for as long as the card is open.
     if (cache) cache.noGo2rtc = true;
     this._dbg(cam, 'no go2rtc stream on any route; using the Home Assistant stream from now on');
     return false;
+  }
+  // Play one go2rtc stream in the single view, trying each proxy route.
+  // ok: playing, or superseded by a newer mount (nothing left to do).
+  // routeWorks: a socket opened, so the stream exists even though it did not play.
+  async _tryGo2rtcSrc(slot, token, clientId, src) {
+    const paths = this._go2rtcPaths(clientId, src);
+    const superseded = { ok: true, routeWorks: true };
+    for (const path of paths) {
+      let r = await this._tryGo2rtcPath(slot, token, path);
+      if (this._engineSeq !== token) return superseded; // nothing to do
+      if (r.ok) { this._go2rtcPath = path; return { ok: true, routeWorks: true }; } // remember what worked
+      // The browser accepted the codec and then could not decode it. Ask for the
+      // same stream without H.265 before giving up on go2rtc entirely.
+      if (r.mediaError) {
+        this._dbg('decode failed, asking go2rtc for H.264 instead:', r.mediaError);
+        r = await this._tryGo2rtcPath(slot, token, path, { noHevc: true });
+        if (this._engineSeq !== token) return superseded;
+        if (r.ok) { this._go2rtcPath = path; return { ok: true, routeWorks: true }; }
+      }
+      // The socket opened but the stream never played: this proxy route is
+      // fine, so the other one won't help.
+      if (r.routeWorks) return { ok: false, routeWorks: true };
+    }
+    return { ok: false, routeWorks: false };
   }
   async _tryGo2rtcPath(slot, token, path, opts = {}) {
     const src = await this._signed(path);
@@ -437,6 +471,47 @@ export class FrigateModernHassCard extends HTMLElement {
     const known = this._go2rtcPath?.includes('/go2rtc/ws/') ? 'new'
                 : this._go2rtcPath ? 'old' : null;
     return known ? [build(known)] : [build('new'), build('old')];
+  }
+  // The card is phone-sized: the same test the grid uses to stack its tiles.
+  _isPhone() {
+    const w = this._cardWidth || this.offsetWidth || 0;
+    return !!w && w < PHONE_PX;
+  }
+  // The go2rtc stream a camera plays in the single view or a grid tile. Cameras
+  // without a streams list keep playing the stream named after the camera.
+  _streamFor(entity, where) { return pickStream(this._streamArgs(entity, where)); }
+  _streamArgs(entity, where) {
+    const camCfg = this._config.cameras.find(c => c.entity === entity) || {};
+    const cache = this._camCache[entity];
+    return {
+      streams: camCfg.streams,
+      fallback: cache?.cam,
+      sel: { ...(this._config.stream_selection || {}), ...(camCfg.stream_selection || {}) },
+      where,
+      phone: this._isPhone(),
+      manual: where === 'single' ? this._manualStream(entity) : null,
+      skip: cache?.missingSrc,
+    };
+  }
+  _markMissing(entity, src) {
+    const cache = this._camCache[entity]; if (!cache) return;
+    (cache.missingSrc = cache.missingSrc || new Set()).add(src);
+  }
+  // A stream picked by hand is remembered on this device only, like the stream
+  // choice in Frigate's own UI: the phone and the desktop keep their own.
+  // Storage can be missing or refuse writes (private mode, some webviews); the
+  // pick then lasts until the page is reloaded.
+  _manualKey(entity) { return `${CARD_TAG}:stream:${entity}`; }
+  _manualStream(entity) {
+    if (this._manualMem && entity in this._manualMem) return this._manualMem[entity];
+    try { return localStorage.getItem(this._manualKey(entity)) || null; } catch (_) { return null; }
+  }
+  _setManualStream(entity, label) {
+    (this._manualMem = this._manualMem || {})[entity] = label || null;
+    try {
+      if (label) localStorage.setItem(this._manualKey(entity), label);
+      else localStorage.removeItem(this._manualKey(entity));
+    } catch (_) { /* kept in memory above */ }
   }
   _applyGo2rtcMode(player) {
     if (this._config.go2rtc_mode === 'webrtc') player.mode = 'webrtc';
@@ -648,8 +723,7 @@ export class FrigateModernHassCard extends HTMLElement {
     const layout = this._activeLayout();
     // On a phone, stacking wins over everything else, a chosen layout included.
     // Four tiles on a 412px screen is not a grid, it is four thumbnails.
-    const w0 = this._cardWidth || this.offsetWidth || 0;
-    const phone = !!w0 && w0 < PHONE_PX;
+    const phone = this._isPhone();
     if (this._config.stack_on_mobile && phone) return 1;
     // Stacking switched off is a request for a grid on the phone, so the floor
     // there is a phone-sized one unless the config names its own.
@@ -763,8 +837,22 @@ export class FrigateModernHassCard extends HTMLElement {
     };
     if (!clientId || !cam) { giveUp(); return; }
 
-    const src = await this._signed(this._go2rtcPaths(clientId, cam)[0]);
-    if (this._gridToken !== token || !slot.isConnected) return;
+    // The stream for this tile, then the camera's own if go2rtc does not know it.
+    const chosen = this._streamFor(entity, 'grid');
+    if (chosen.src !== cam) {
+      this._dbg(`grid tile ${entity}: stream "${chosen.label}" (${chosen.src}), ${chosen.why}`);
+      const r = await this._tryGridSrc(slot, entity, token, clientId, chosen.src, giveUp);
+      if (r !== 'failed') return; // playing, or the tile moved on
+      this._dbg(`grid tile ${entity}: ${chosen.src} did not play, falling back to ${cam}`);
+    }
+    if ((await this._tryGridSrc(slot, entity, token, clientId, cam, giveUp)) === 'failed') giveUp();
+  }
+  // One go2rtc stream in a grid tile. 'playing', 'gone' (the tile was rebuilt
+  // or now shows something else) or 'failed'. A configured stream whose socket
+  // never opened is remembered as missing, like in the single view.
+  async _tryGridSrc(slot, entity, token, clientId, srcName, giveUp) {
+    const src = await this._signed(this._go2rtcPaths(clientId, srcName)[0]);
+    if (this._gridToken !== token || !slot.isConnected) return 'gone';
 
     const player = document.createElement('frigate-go2rtc-player');
     player.style.cssText = 'width:100%;height:100%;display:block;pointer-events:none';
@@ -778,6 +866,7 @@ export class FrigateModernHassCard extends HTMLElement {
     player.src = src;
     (this._gridPlayers = this._gridPlayers || []).push(player);
 
+    let opened = false;
     const ok = await new Promise(resolve => {
       let done = false;
       const finish = v => { if (!done) { done = true; clearInterval(poll); resolve(v); } };
@@ -789,23 +878,25 @@ export class FrigateModernHassCard extends HTMLElement {
       const poll = setInterval(() => {
         const elapsed = Date.now() - started;
         const open = player.wsState === WebSocket.OPEN || player.pcState === WebSocket.OPEN;
+        if (open) opened = true;
         if ((!open && elapsed > 4000) || elapsed > 15000) finish(false);
       }, 250);
     });
     if (this._gridToken !== token || !slot.isConnected || !player.isConnected) {
       this._stopGo2rtcPlayer(player);
       this._gridPlayers = (this._gridPlayers || []).filter(x => x !== player);
-      return;
+      return 'gone';
     }
-    this._dbg('grid tile', entity, ok ? 'playing' : 'gave up', { ws: player.wsState, pc: player.pcState });
+    this._dbg('grid tile', entity, srcName, ok ? 'playing' : 'gave up', { ws: player.wsState, pc: player.pcState });
     if (ok) {
       slot.querySelector('.ph')?.remove();
       this._startGo2rtcWatchdog(player, giveUp);
-      return;
+      return 'playing';
     }
     this._stopGo2rtcPlayer(player);
     this._gridPlayers = (this._gridPlayers || []).filter(p => p !== player);
-    giveUp();
+    if (!opened && srcName !== this._camCache[entity]?.cam) this._markMissing(entity, srcName);
+    return 'failed';
   }
 
   // ── custom stream controls ────────────────────────────────
@@ -828,8 +919,51 @@ export class FrigateModernHassCard extends HTMLElement {
     // Only meaningful in the wide layout, where the events panel sits beside the
     // cameras. CSS hides it when narrow, since there the browse toggle does this.
     const events = `<button class="tool" id="sc-events"></button>`;
-    bar.innerHTML = `${grid}${fs}${events}`;
+    bar.innerHTML = `${this._streamPickerHtml(inGrid)}${grid}${fs}${events}`;
+    bar.querySelector('#sc-stream')?.addEventListener('change', e => this._pickStream(e.currentTarget.value));
     this._applyEventsCollapsed();
+  }
+  // Stream picker for the single view, shown when the camera lists more than
+  // one go2rtc stream. "Auto" follows stream_selection and names the stream it
+  // chose; a label pins that stream on this device. The grid is not affected:
+  // its tiles always follow stream_selection, so a pick made for a closer look
+  // does not turn every tile into a full-resolution stream.
+  _streamPickerHtml(inGrid) {
+    if (inGrid || this._config.live_provider !== 'go2rtc') return '';
+    const entity = this._activeCam?.entity;
+    const streams = this._config.cameras.find(c => c.entity === entity)?.streams;
+    if (!streams || Object.keys(streams).length < 2) return '';
+    const esc = v => String(v).replace(/[&<>"']/g, ch => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[ch]));
+    const manual = this._manualStream(entity);
+    const pinned = manual && Object.prototype.hasOwnProperty.call(streams, manual) ? manual : '';
+    const auto = pickStream({ ...this._streamArgs(entity, 'single'), manual: null });
+    const missing = this._camCache[entity]?.missingSrc;
+    const opts = Object.keys(streams).map(l => {
+      const gone = missing?.has(streams[l]) ? ' (unavailable)' : '';
+      return `<option value="${esc(l)}" ${l === pinned ? 'selected' : ''}>${esc(l)}${gone}</option>`;
+    }).join('');
+    // A stream that did not play is replaced by the camera's own. Say so on the
+    // selected entry, or the picker names a stream that is not on screen.
+    const live = this._liveSrc?.entity === entity ? this._liveSrc.src : null;
+    const wanted = pinned ? streams[pinned] : auto.src;
+    const onScreen = live && live !== wanted
+      ? ` → ${esc(Object.keys(streams).find(l => streams[l] === live) || live)}` : '';
+    const autoLbl = (auto.label ? `Auto · ${esc(auto.label)}` : 'Auto') + (pinned ? '' : onScreen);
+    const optsMarked = pinned && onScreen
+      ? opts.replace(`value="${esc(pinned)}" selected>${esc(pinned)}`, `value="${esc(pinned)}" selected>${esc(pinned)}${onScreen}`)
+      : opts;
+    return `<select class="tool tool-sel" id="sc-stream" title="${onScreen ? 'The chosen stream did not play; the camera stream is shown instead' : 'Live stream for this camera on this device'}">
+      <option value="" ${pinned ? '' : 'selected'}>${autoLbl}</option>${optsMarked}</select>`;
+  }
+  _pickStream(label) {
+    const entity = this._activeCam?.entity; if (!entity) return;
+    // Picking a stream by hand is also a request to try it again, even if it
+    // failed earlier in this session.
+    const src = label && this._config.cameras.find(c => c.entity === entity)?.streams?.[label];
+    if (src) this._camCache[entity]?.missingSrc?.delete(src);
+    this._setManualStream(entity, label);
+    this._dbg(`single view ${entity}: stream ${label ? `pinned to "${label}"` : 'back to automatic'} on this device`);
+    this._mountEngine();
   }
   _applyEventsCollapsed() {
     const card = this.shadowRoot.querySelector('.card'); if (!card) return;

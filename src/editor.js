@@ -1,5 +1,5 @@
 // editor.js — FrigateModernHassCardEditor config panel
-import { DEFAULT_ROTATE_S, GRID_LAYOUTS, findLayout, camSolid, isHex } from './constants.js';
+import { DEFAULT_ROTATE_S, GRID_LAYOUTS, findLayout, camSolid, isHex, CAM_ONLY_KEYS, withCamOnly } from './constants.js';
 
 export class FrigateModernHassCardEditor extends HTMLElement {
   setConfig(c) { this._config=c; this._render(); }
@@ -293,9 +293,13 @@ export class FrigateModernHassCardEditor extends HTMLElement {
       ev.stopImmediatePropagation();
       const cur = this._getCams(); // keeps the sizes, which belong to the tile
       const nameOf = k => before[k]?.name || '';
-      // Name and colour belong to the camera, so they move with it; the size
-      // belongs to the tile and stays.
-      const withColor = (o, k) => { const x = { ...o }; delete x.color; if (isHex(before[k]?.color)) x.color = before[k].color; return x; };
+      // Name, colour and streams belong to the camera, so they move with it;
+      // the size belongs to the tile and stays.
+      const withColor = (o, k) => {
+        const x = { ...o }; delete x.color;
+        if (isHex(before[k]?.color)) x.color = before[k].color;
+        return withCamOnly(x, before[k]);
+      };
       cur[i] = withColor({ ...cur[i], entity: picked, name: nameOf(j) }, j);
       cur[j] = withColor({ ...cur[j], entity: before[i]?.entity || '', name: nameOf(i) }, i);
       this._config = { ...this._config, cameras: cur }; delete this._config.camera_entity;
@@ -358,20 +362,34 @@ export class FrigateModernHassCardEditor extends HTMLElement {
       // one, so compare it with the default for this place in the list.
       const pickedColor = r.querySelector('[data-cam-color]')?.value || '';
       const color = isHex(pickedColor) && pickedColor.toLowerCase() !== camSolid(idx, rows.length).toLowerCase() ? pickedColor : null;
-      return {
-        entity: r.querySelector('[data-cam-entity]')?.value || '',
+      const entity = r.querySelector('[data-cam-entity]')?.value || '';
+      return withCamOnly({
+        entity,
         name: r.querySelector('[data-cam-name]')?.value || '',
         // Only carry a size when it is not the default, to keep configs clean.
         ...(span > 1 ? { span } : {}),
         ...(color ? { color } : {}),
-      };
+      }, this._camSettings(entity));
     });
+  }
+  // The YAML-only settings of a camera as currently configured, found by entity
+  // because they belong to the camera wherever it sits in the grid. A single
+  // camera written as camera_entity keeps its streams at the top level.
+  _camSettings(entity) {
+    if (!entity) return null;
+    const row = (this._config?.cameras || []).find(c => c.entity === entity);
+    if (row) return row;
+    if (this._config?.camera_entity === entity && this._config.streams) return { streams: this._config.streams };
+    return null;
   }
   _u() {
     const g = id => this.querySelector('#'+id)?.value?.trim() || '';
     const cams = this._getCams().filter(c => c.entity);
     const c = { ...this._config };
-    if (cams.length > 1) { c.cameras = cams; delete c.camera_entity; }
+    // A single camera with settings of its own stays in the cameras: form, where
+    // those settings live. Folding it into camera_entity would drop them.
+    const ownSettings = cams.some(x => CAM_ONLY_KEYS.some(k => k in x));
+    if (cams.length > 1 || ownSettings) { c.cameras = cams; delete c.camera_entity; if (ownSettings) delete c.streams; }
     else if (cams.length === 1) { c.camera_entity = cams[0].entity; delete c.cameras; }
     const t=g('title'),s=g('subtitle'),w=g('window_hours'),r=g('rotate_seconds');
     if(t) c.title=t; else delete c.title;
