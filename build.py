@@ -139,6 +139,10 @@ def bundle(beta=False):
         joined = joined.replace(
             "CARD_TAG = 'frigate-modern-hass-card'",
             "CARD_TAG = 'frigate-modern-hass-card-beta'")
+        # The player too: the installed card registers frigate-go2rtc-player
+        # first, and customElements keeps the first definition, so without this
+        # the beta would quietly run the installed card's player.
+        joined = re.sub(r'frigate-go2rtc-player(?![\w-])', 'frigate-go2rtc-player-beta', joined)
 
     with open(out, 'w', encoding='utf-8') as f:
         f.write(joined)
