@@ -69,6 +69,7 @@ def check_config_options(source):
     block = source.split(marker, 1)[1].split(chr(10) + '    };', 1)[0]
     accepted = set(re.findall(r'^\s{6}(\w+):', block, re.M))
     accepted |= {'cameras', 'camera_entity', 'entity'}  # entity belongs to a camera row
+    accepted |= {'streams'}  # read with camera_entity; a cameras: list keeps them per camera
     written = set(re.findall(r'c\.(\w+)\s*=', source))
     written |= set(re.findall(r'delete c\.(\w+)', source))
     missing = sorted(written - accepted)

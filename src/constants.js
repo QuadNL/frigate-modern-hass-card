@@ -119,7 +119,65 @@ export function normSpan(span) {
   if (span && typeof span === 'object') return { cols: clamp(span.cols), rows: clamp(span.rows) };
   return { cols: 1, rows: 1 };
 }
-export function mkCamState() { return { clientId:'frigate', cam:'', events:[], recordings:[], reviews:[], kept:[], discovered:false }; }
+export function mkCamState() { return { clientId:'frigate', cam:'', events:[], recordings:[], reviews:[], kept:[], discovered:false, missingSrc:null }; }
+
+// ── go2rtc stream selection ──────────────────────────────────
+// A camera's go2rtc streams, as { label: go2rtc stream name }. A list of names
+// is accepted too and uses each name as its own label. Anything that is not a
+// non-empty string is dropped, so a half-written YAML entry cannot produce a
+// src= of "undefined". null when nothing usable is left: the camera then plays
+// the stream named after it, as it always has.
+export function normStreams(v) {
+  const out = {};
+  const add = (label, name) => {
+    const l = typeof label === 'string' ? label.trim() : '';
+    const n = typeof name === 'string' ? name.trim() : '';
+    if (l && n && !(l in out)) out[l] = n;
+  };
+  if (Array.isArray(v)) v.forEach(n => add(n, n));
+  else if (v && typeof v === 'object') Object.entries(v).forEach(([l, n]) => add(l, n));
+  return Object.keys(out).length ? out : null;
+}
+// Settings that belong to a camera rather than to its tile, and that the editor
+// has no fields for. The editor rebuilds each camera from its form, so these are
+// carried over from the existing config or they would vanish on the next save.
+export const CAM_ONLY_KEYS = ['streams', 'stream_selection'];
+export function withCamOnly(row, from) {
+  const out = { ...row };
+  for (const k of CAM_ONLY_KEYS) { delete out[k]; if (from && from[k] != null) out[k] = from[k]; }
+  return out;
+}
+// Which stream label to prefer where. Only string values survive.
+export const STREAM_CONTEXTS = ['default', 'grid', 'mobile', 'mobile_grid'];
+export function normStreamSel(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const out = {};
+  for (const k of STREAM_CONTEXTS) if (typeof v[k] === 'string' && v[k].trim()) out[k] = v[k].trim();
+  return Object.keys(out).length ? out : null;
+}
+// Pick the go2rtc stream for one camera in one place.
+//   streams   the camera's normStreams() result, or null
+//   fallback  the stream named after the camera (today's behaviour)
+//   sel       stream_selection: the card's, overlaid with the camera's own
+//   where     'single' or 'grid';  phone: the card is phone-sized
+//   manual    label picked by hand on this device (single view only)
+//   skip      stream names known not to exist, never picked again
+// Order: the manual pick, then the preference for this place, then the first
+// stream listed, then the camera's own name. Returns { src, label, why }.
+export function pickStream({ streams, fallback, sel, where, phone, manual, skip }) {
+  if (!streams) return { src: fallback, label: null, why: 'no streams configured' };
+  const usable = l => !!l && Object.prototype.hasOwnProperty.call(streams, l) && !(skip && skip.has(streams[l]));
+  const pick = (l, why) => ({ src: streams[l], label: l, why });
+  if (where === 'single' && usable(manual)) return pick(manual, 'picked on this device');
+  const s = sel || {};
+  const order = where === 'grid'
+    ? (phone ? ['mobile_grid', 'grid', 'mobile', 'default'] : ['grid', 'default'])
+    : (phone ? ['mobile', 'default'] : ['default']);
+  for (const k of order) if (usable(s[k])) return pick(s[k], `stream_selection.${k}`);
+  const first = Object.keys(streams).find(usable);
+  if (first) return pick(first, 'first stream listed');
+  return { src: fallback, label: null, why: 'no listed stream is available' };
+}
 export function camDisplayName(c) { return c.name || (c.entity||'').replace(/^camera\./,'').replace(/_/g,' '); }
 
 // ── main card ────────────────────────────────────────────────

@@ -216,6 +216,10 @@ export const STYLES = `
   .tool svg{width:13px;height:13px;display:block;} .tool:hover{color:#93c5fd;border-color:var(--c-acc-bdr);}
   /* Labelled tool: the view switch is worth reading, not just recognising. */
   .tool-txt{display:inline-flex;align-items:center;gap:5px;padding:4px 9px;font-size:11px;font-weight:600;}
+  /* Stream picker: a native select, so it works the same with touch and a
+     mouse. Capped so a long label cannot push the other tools off the bar. */
+  .tool-sel{font-size:11px;font-weight:600;padding:3px 6px;max-width:150px;font-family:inherit;}
+  .tool-sel option{background:var(--c-bg-panel);color:var(--c-text);}
   .tl-track{position:relative;height:30px;background:var(--c-bg-panel);border-radius:6px;overflow:hidden;cursor:grab;touch-action:pan-y;}
   .tl-track.grab{cursor:grabbing;}
   .tl-track::before{content:'';position:absolute;inset:0;background:repeating-linear-gradient(90deg,transparent,transparent calc(100%/12 - 1px),rgba(255,255,255,.04) calc(100%/12 - 1px),rgba(255,255,255,.04) calc(100%/12));}
