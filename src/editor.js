@@ -171,6 +171,7 @@ export class FrigateModernHassCardEditor extends HTMLElement {
           <label class="radio-lbl"><input type="radio" name="theme" value="dark"  ${(this._config?.theme||'dark')==='dark' ?'checked':''}> Dark</label>
           <label class="radio-lbl"><input type="radio" name="theme" value="light" ${this._config?.theme==='light'?'checked':''}> Light</label>
           <label class="radio-lbl"><input type="radio" name="theme" value="auto"  ${this._config?.theme==='auto' ?'checked':''}> Auto (browser)</label>
+          <label class="radio-lbl"><input type="radio" name="theme" value="ha"    ${this._config?.theme==='ha'   ?'checked':''}> Home Assistant</label>
         </div>
       </div>
       <div class="section">

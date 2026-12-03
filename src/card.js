@@ -57,7 +57,9 @@ export class FrigateModernHassCard extends HTMLElement {
       default_view: config.default_view === 'grid' ? 'grid' : 'single',
       hidden_tabs: Array.isArray(config.hidden_tabs) ? config.hidden_tabs : [],
       stream_height: config.stream_height ? Number(config.stream_height) : null,
-      theme: ['light','dark','auto'].includes(config.theme) ? config.theme : 'dark',
+      // 'ha' takes the colours of the active Home Assistant theme, which also
+      // makes it follow HA's light and dark mode.
+      theme: ['light','dark','auto','ha'].includes(config.theme) ? config.theme : 'dark',
       accent_color: config.accent_color || null,
       bg_color: config.bg_color || null,
       // Live view source. 'go2rtc' streams via Frigate's built-in go2rtc
@@ -1129,7 +1131,7 @@ export class FrigateModernHassCard extends HTMLElement {
         : `<div class="pill icon-only" data-tab="${id}" title="${label}">${icon}</div>`;
 
     this.shadowRoot.innerHTML = `<style>${STYLES}</style>
-      <ha-card class="card ${this._config.theme==='light'?'theme-light':this._config.theme==='auto'?'theme-auto':''}" id="card">
+      <ha-card class="card ${this._config.theme==='light'?'theme-light':this._config.theme==='auto'?'theme-auto':this._config.theme==='ha'?'theme-ha':''}" id="card">
         <div class="layout" id="layout">
           <div class="col-left">
             <!-- feed: single stream or grid -->
@@ -1232,6 +1234,7 @@ export class FrigateModernHassCard extends HTMLElement {
       theme = (haDark ?? osDark ?? true) ? 'dark' : 'light';
     }
     card.classList.toggle('theme-light', theme === 'light');
+    card.classList.toggle('theme-ha', theme === 'ha');
     card.classList.remove('theme-auto'); // resolved to light/dark above
 
     // Custom accent color — compute bg/border variants from hex
