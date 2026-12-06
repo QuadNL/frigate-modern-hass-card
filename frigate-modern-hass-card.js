@@ -119,6 +119,22 @@ function normSpan(span) {
   if (span && typeof span === 'object') return { cols: clamp(span.cols), rows: clamp(span.rows) };
   return { cols: 1, rows: 1 };
 }
+// Recordings: when the live window moves on, only its newest stretch is fetched
+// again. Frigate can still add a segment some time after it was recorded, so
+// the refetch reaches back this far rather than starting where the last fetch
+// ended.
+const REC_OVERLAP_S = 300;
+// The previous list plus a fresh fetch of [from, before]: segments from before
+// `from` are kept, the fresh fetch is the truth from `from` on, and anything
+// that ended before the window start is dropped. Deduplicated by id.
+function mergeRecWindow(prev, fresh, after, from) {
+  const out = new Map();
+  for (const r of prev || []) {
+    if (r.start_time < from && (r.end_time ?? r.start_time) > after) out.set(r.id ?? `t${r.start_time}`, r);
+  }
+  for (const r of fresh || []) out.set(r.id ?? `t${r.start_time}`, r);
+  return [...out.values()];
+}
 function mkCamState() { return { clientId:'frigate', cam:'', events:[], recordings:[], reviews:[], kept:[], discovered:false }; }
 function camDisplayName(c) { return c.name || (c.entity||'').replace(/^camera\./,'').replace(/_/g,' '); }
 
@@ -1171,7 +1187,7 @@ class FrigateModernHassCard extends HTMLElement {
     this._eventsCollapsed = false; // wide layout only; narrow uses the browse toggle
     this._winEnd = 0; this._winStart = 0;
     this._loading = false; this._exhausted = false;
-    this._daysWithActivity = new Set();
+    this._calSummary = null; this._calSummaryAt = 0; // events/summary, fetched when the calendar opens
     this._filterLabel = 'all'; this._filterZone = 'all'; this._favOnly = false;
     this._calMonth = null;
     this._engine = null; this._unsub = null;
@@ -1342,7 +1358,6 @@ class FrigateModernHassCard extends HTMLElement {
     // tiles for bandwidth and connections.
     if (!startInGrid) await this._mountEngine();
     await this._loadWindow(true);
-    this._loadCalendar();
     this._subscribe();
     this._startRefresh();
     const shouldRotate = this._config.rotate_on_load || this._config.rotate_seconds > 0;
@@ -2185,8 +2200,7 @@ class FrigateModernHassCard extends HTMLElement {
       this._events = Array.isArray(ev)?ev:[];
     } catch(e) { console.error('[Frigate] events',e); }
     try {
-      const rec = await this._ws({ type:'frigate/recordings/get', instance_id:clientId, camera:cam, after, before });
-      this._recordings = Array.isArray(rec)?rec:[];
+      this._recordings = await this._fetchRecs(this._camCache[this._activeCam?.entity] || this._cc(), after, before);
     } catch(_) { this._recordings=[]; }
     const ent=this._activeCam?.entity;
     if (ent&&this._camCache[ent]) { this._camCache[ent].events=this._events; this._camCache[ent].recordings=this._recordings; }
@@ -2221,8 +2235,7 @@ class FrigateModernHassCard extends HTMLElement {
       ...all.map(async c => {
         const cc = this._camCache[c.entity];
         try {
-          const r = await this._ws({type:'frigate/recordings/get',instance_id:cc.clientId,camera:cc.cam,after,before});
-          recs.set(c.entity, Array.isArray(r) ? r : []);
+          recs.set(c.entity, await this._fetchRecs(cc, after, before));
         } catch(_) {}
       }),
     ]);
@@ -2231,6 +2244,38 @@ class FrigateModernHassCard extends HTMLElement {
     if (after !== this._winStart || before !== this._winEnd) return;
     for (const [ent, r] of recs) this._camCache[ent].recordings = r;
     if (this._eventsMode==='all') { this._renderList(); this._renderTimeline(); }
+  }
+
+  // Recordings for one camera and window. A list of a day's segments runs to
+  // megabytes, and the live window used to fetch all of it again on every
+  // refresh and every finished event, for each camera in the grid. When the
+  // window has only moved forward, the segments before its newest stretch are
+  // already here, so only that stretch is fetched (see REC_OVERLAP_S). Identical
+  // requests that overlap in time share one fetch: the single view and the grid
+  // both ask for the active camera.
+  async _fetchRecs(cc, after, before) {
+    const prev = cc.recWin;
+    const same = prev && prev.cam === cc.cam && prev.clientId === cc.clientId;
+    // Just fetched for this window (the grid asking right after the single view).
+    if (same && prev.after <= after && prev.before >= before && Date.now() - prev.at < 5000) {
+      return prev.list.filter(r => (r.end_time ?? r.start_time) > after && r.start_time < before);
+    }
+    const incremental = same && prev.after <= after && before >= prev.before && after < prev.before;
+    const from = incremental ? Math.max(after, prev.before - REC_OVERLAP_S) : after;
+    const key = `${cc.clientId}|${cc.cam}|${from}|${before}`;
+    const inflight = this._recInflight = this._recInflight || new Map();
+    let req = inflight.get(key);
+    if (!req) {
+      req = this._ws({ type:'frigate/recordings/get', instance_id:cc.clientId, camera:cc.cam, after:from, before })
+        .finally(() => inflight.delete(key));
+      inflight.set(key, req);
+    }
+    const fresh = await req;
+    const list = Array.isArray(fresh) ? fresh : [];
+    const merged = incremental ? mergeRecWindow(prev.list, list, after, from) : list;
+    cc.recWin = { cam: cc.cam, clientId: cc.clientId, after, before, list: merged, at: Date.now() };
+    this._dbg(`recordings ${cc.cam}: ${incremental ? `last ${Math.round((before - from) / 60)} min` : 'whole window'}, ${list.length} fetched, ${merged.length} in window`);
+    return merged;
   }
 
   async _loadKept() {
@@ -2251,8 +2296,12 @@ class FrigateModernHassCard extends HTMLElement {
   async _loadCalendar() {
     const {clientId,cam}=this._cc();
     try {
+      // The summary covers every camera and every day Frigate has kept, which
+      // can run to megabytes, and it only marks days in the calendar. So it is
+      // fetched when the calendar is opened, at most hourly, rather than every
+      // time the card starts.
       const sum=await this._ws({type:'frigate/events/summary',instance_id:clientId,timezone:this._tz()});
-      if(Array.isArray(sum)) this._daysWithActivity=new Set(sum.filter(s=>s.camera===cam&&s.day).map(s=>s.day));
+      if(Array.isArray(sum)) { this._calSummary=sum; this._calSummaryAt=Date.now(); }
     } catch(_) {}
   }
   _tz() { return this._hass?.config?.time_zone||Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC'; }
@@ -3008,7 +3057,8 @@ class FrigateModernHassCard extends HTMLElement {
     clearTimeout(this._toastT); this._toastT=setTimeout(()=>{ t.style.display='none'; },ms);
   }
   _toggleFilter() { const p=this.shadowRoot.querySelector('#filter-panel'); const open=p.style.display==='none'; this.shadowRoot.querySelector('#cal-panel').style.display='none'; p.style.display=open?'block':'none'; if(open) this._renderFilter(); }
-  _toggleCal() { const p=this.shadowRoot.querySelector('#cal-panel'); const open=p.style.display==='none'; this.shadowRoot.querySelector('#filter-panel').style.display='none'; p.style.display=open?'block':'none'; if(open){ this._calMonth=this._calMonth||new Date(this._winEnd*1000); this._renderCal(); } }
+  _toggleCal() { const p=this.shadowRoot.querySelector('#cal-panel'); const open=p.style.display==='none'; this.shadowRoot.querySelector('#filter-panel').style.display='none'; p.style.display=open?'block':'none'; if(open){ this._calMonth=this._calMonth||new Date(this._winEnd*1000); this._renderCal();
+      if(!this._calSummary||Date.now()-this._calSummaryAt>3600e3) this._loadCalendar().then(()=>{ if(p.style.display!=='none') this._renderCal(); }); } }
 
   // ── calendar ──────────────────────────────────────────────
   _calNav(d) { const m=this._calMonth||new Date(); m.setMonth(m.getMonth()+d); this._calMonth=new Date(m); this._renderCal(); }
@@ -3020,12 +3070,16 @@ class FrigateModernHassCard extends HTMLElement {
   }
   _renderCal() {
     const p=this.shadowRoot.querySelector('#cal-panel'); if(!p) return;
+    // Days with activity for the camera on screen now, not the one the card
+    // started on.
+    const cam=this._cc().cam;
+    const active=new Set((this._calSummary||[]).filter(s=>s.camera===cam&&s.day).map(s=>s.day));
     const m=this._calMonth||new Date(); const y=m.getFullYear(),mo=m.getMonth();
     const first=new Date(y,mo,1); const startDow=(first.getDay()+6)%7; const days=new Date(y,mo+1,0).getDate();
     let cells=''; for(let i=0;i<startDow;i++) cells+='<span></span>';
     for(let d=1;d<=days;d++){
       const ds=`${y}-${String(mo+1).padStart(2,'0')}-${String(d).padStart(2,'0')}`;
-      cells+=`<button class="cday" data-cal-day="${ds}">${d}${this._daysWithActivity.has(ds)?'<i class="cdot"></i>':''}</button>`;
+      cells+=`<button class="cday" data-cal-day="${ds}">${d}${active.has(ds)?'<i class="cdot"></i>':''}</button>`;
     }
     p.innerHTML=`<div class="cal-head"><button data-cal-nav="-1">‹</button><b>${m.toLocaleDateString(this._timeFmt()[0],{month:'long',year:'numeric'})}</b><button data-cal-nav="1">›</button></div>
       <div class="cal-dow"><span>M</span><span>T</span><span>W</span><span>T</span><span>F</span><span>S</span><span>S</span></div>
