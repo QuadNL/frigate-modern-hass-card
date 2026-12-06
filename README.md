@@ -1,6 +1,6 @@
 # Frigate Modern Hass Card
 
-[![HACS Custom](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://github.com/hacs/integration)
+[![Marketplace](https://img.shields.io/badge/Home%20Assistant-Marketplace-41BDF5.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=QuadNL&repository=frigate-modern-hass-card&category=plugin)
 [![GitHub Release](https://img.shields.io/github/release/QuadNL/frigate-modern-hass-card.svg)](https://github.com/QuadNL/frigate-modern-hass-card/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Ko-Fi][ko_fi_shield]][ko_fi]
@@ -23,13 +23,21 @@ A modern, feature-rich Lovelace card for [Frigate NVR](https://frigate.video) in
 - **Theming**: dark / light / auto, custom accent + background colour picker
 - **Auto-rotate**: configurable interval rotation across cameras
 
-## Installation via HACS
+## Installation via the Marketplace
 
-1. Open HACS → Frontend
-2. Click ⋮ → Custom repositories
-3. Add `https://github.com/QuadNL/frigate-modern-hass-card` as type **Dashboard**
-4. Install "Frigate Modern Hass Card"
-5. Hard-refresh your browser
+[![Open your Home Assistant instance and open this card in the Marketplace.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=QuadNL&repository=frigate-modern-hass-card&category=plugin)
+
+1. Click the button above, or go to **Settings → Marketplace** and search for "Frigate Modern Hass Card"
+2. Install it. Home Assistant adds the dashboard resource for you
+3. Hard-refresh your browser
+
+### Adding the card to a dashboard
+
+1. Open a dashboard and click ✏️ **Edit dashboard**
+2. Click **+ Add card** and search for "Frigate Modern Hass Card"
+3. Pick your Frigate cameras in the card editor and save
+
+The card needs the [Frigate integration](https://github.com/blakeblackshear/frigate-hass-integration) to be set up, so that your Frigate cameras show up as camera entities in Home Assistant.
 
 ## Manual Installation
 
