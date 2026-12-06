@@ -2582,7 +2582,7 @@ class FrigateModernHassCard extends HTMLElement {
               </div>
               <div class="filter-panel" id="filter-panel" style="display:none"></div>
               <div class="cal-panel" id="cal-panel" style="display:none"></div>
-              <div class="tl-track" id="tl-track" title="Drag · scroll=zoom · Shift+scroll=pan"><div class="tl-now"></div></div>
+              <div class="tl-track" id="tl-track" title="Tap to play · drag · scroll=zoom · Shift+scroll=pan"><div class="tl-now"></div></div>
               <div class="grp-panel" id="grp-panel" hidden></div>
               <div class="tl-labels" id="tl-labels"></div>
               <div class="legend" id="legend"></div>
@@ -2773,6 +2773,7 @@ class FrigateModernHassCard extends HTMLElement {
     const grp = e.target.closest('[data-grp-s]'); if (grp) return this._openGroup(grp);
     if (e.target.closest('[data-grp-close]')) return this._pickGroup(null);
     const tick = e.target.closest('[data-tick]');
+    if (!tick && e.target.closest('#tl-track')) { if (!this._tlMoved) this._playAtX(e.clientX); return; }
     if (tick) {
       this._pickGroup(null);
       return this._viewMode === 'grid' ? this._openInGridSlot(tick.dataset.tick) : this._open(tick.dataset.tick);
@@ -3134,8 +3135,8 @@ class FrigateModernHassCard extends HTMLElement {
   // A recording picked in grid view plays in its camera's tile, as a clip does.
   // It used to start in the single view player, hidden behind the grid. The
   // video's own controls seek; downloading stays in the single view.
-  async _openRecInGridSlot(row) {
-    const rs = +row.dataset.rs, re = +row.dataset.re, ci = +row.dataset.ci;
+  _openRecInGridSlot(row) { return this._openRecInGrid(+row.dataset.ci, +row.dataset.rs, +row.dataset.re); }
+  async _openRecInGrid(ci, rs, re) {
     const cam = this._config.cameras[ci], cc = cam && this._camCache[cam.entity];
     const slot = this.shadowRoot.querySelectorAll('#cam-grid .grid-slot:not(.placeholder)')[ci];
     if (!slot || !cc) return;
@@ -3150,6 +3151,32 @@ class FrigateModernHassCard extends HTMLElement {
         <button class="btn back grid-close-btn" data-restore-slot="${ci}" title="Back to live">${ICONS.back}<span>Live</span></button>`;
     this._playMedia(slot.querySelector('video'));
     this._fadeLabel(slot.querySelector('.grid-label'));
+  }
+  // Tap on the timeline: play the recording under the finger from that moment
+  // (#26). Single view plays the camera on screen. The grid has one band for
+  // all cameras, so it plays in the tile of a camera that recorded then,
+  // preferring the active one.
+  _playAtX(clientX) {
+    const track = this.shadowRoot.querySelector('#tl-track'); if (!track) return;
+    const rect = track.getBoundingClientRect(); if (!rect.width) return;
+    const span = this._winEnd - this._winStart;
+    const t = Math.round(this._winStart + span * Math.min(1, Math.max(0, (clientX - rect.left) / rect.width)));
+    // A few pixels either side still count, so a narrow block can be hit.
+    const slack = span / rect.width * 4;
+    const hit = recs => this._mergeRecs(recs || []).find(r => r.start_time - slack <= t && (r.end_time || r.start_time) + slack >= t);
+    if (this._viewMode === 'grid') {
+      const cams = this._config.cameras.map((c, ci) => ({ ci, r: hit(this._camCache[c.entity]?.recordings) })).filter(x => x.r);
+      const pick = cams.find(x => x.ci === this._activeCamIdx) || cams[0];
+      if (!pick) return this._toast(`No recording at ${this._time(t)}`, 1800);
+      const from = Math.max(pick.r.start_time, Math.min(t, (pick.r.end_time || t) - 1));
+      return this._openRecInGrid(pick.ci, from, pick.r.end_time || Math.floor(Date.now() / 1000));
+    }
+    const r = hit(this._recordings);
+    if (!r) return this._toast(`No recording at ${this._time(t)}`, 1800);
+    const end = r.end_time || Math.floor(Date.now() / 1000);
+    const from = Math.max(r.start_time, Math.min(t, end - 1));
+    this._showRecording(r.start_time, end, from > r.start_time ? from : null);
+    this._playInfo({ label: 'Recording', start_time: from });
   }
   _toggleRecSeek(row) {
     // Capture rs/re directly from this specific row's dataset — no shared state
@@ -3328,9 +3355,12 @@ class FrigateModernHassCard extends HTMLElement {
     // ever un-hovers, so the tile stayed framed.
     track.addEventListener('pointerover',e=>{if(e.pointerType!=='mouse')return;const t=e.target.closest('[data-cis]');this._hlTiles(t?t.dataset.cis:'');});
     track.addEventListener('pointerleave',()=>this._hlTiles(''));
-    const dn=x=>{drag=true;sx=x;sws=this._winStart;swe=this._winEnd;track.classList.add('grab');};
-    const mv=x=>{if(!drag)return;const w=track.clientWidth||1;const sp=swe-sws;const sh=Math.round((x-sx)/w*sp);let ns=sws-sh,ne=swe-sh;const now=Math.floor(Date.now()/1000);if(ne>now){const a=ne-now;ne-=a;ns-=a;}this._winStart=ns;this._winEnd=ne;this._renderTimeline();this._renderRange();};
-    const up=()=>{if(!drag)return;drag=false;track.classList.remove('grab');this._loadWindow(true);};
+    // A tap is not a drag: the window only starts to move once the pointer has
+    // gone a few pixels, so a tap on a recording plays it (_playAtX) instead
+    // of nudging the window and playing nothing (#26).
+    const dn=x=>{drag=true;sx=x;sws=this._winStart;swe=this._winEnd;this._tlMoved=false;track.classList.add('grab');};
+    const mv=x=>{if(!drag)return;if(!this._tlMoved&&Math.abs(x-sx)<5)return;this._tlMoved=true;const w=track.clientWidth||1;const sp=swe-sws;const sh=Math.round((x-sx)/w*sp);let ns=sws-sh,ne=swe-sh;const now=Math.floor(Date.now()/1000);if(ne>now){const a=ne-now;ne-=a;ns-=a;}this._winStart=ns;this._winEnd=ne;this._renderTimeline();this._renderRange();};
+    const up=()=>{if(!drag)return;drag=false;track.classList.remove('grab');if(this._tlMoved)this._loadWindow(true);};
     track.addEventListener('mousedown',e=>{e.preventDefault();dn(e.clientX);});
     window.addEventListener('mousemove',e=>mv(e.clientX));
     window.addEventListener('mouseup',up);
@@ -3348,8 +3378,9 @@ class FrigateModernHassCard extends HTMLElement {
         const midX=(e.touches[0].clientX+e.touches[1].clientX)/2;
         const frac=Math.min(1,Math.max(0,(midX-rect.left)/rect.width));
         const span=this._winEnd-this._winStart;
+        this._tlMoved=true; // a pinch is never a tap
         pinch={d0:gap(e.touches[0],e.touches[1])||1,span0:span,anchor:this._winStart+span*frac,frac};
-      } else { pinch=null; dn(e.touches[0].clientX); }
+      } else { pinch=null; this._tlMoved=false; dn(e.touches[0].clientX); }
     },{passive:true});
     track.addEventListener('touchmove',e=>{
       if(pinch&&e.touches.length===2){
