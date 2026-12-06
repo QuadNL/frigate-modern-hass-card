@@ -124,6 +124,8 @@ function normSpan(span) {
 // the refetch reaches back this far rather than starting where the last fetch
 // ended.
 const REC_OVERLAP_S = 300;
+// And every this often the whole window is fetched again regardless.
+const REC_FULL_S = 1800;
 // The previous list plus a fresh fetch of [from, before]: segments from before
 // `from` are kept, the fresh fetch is the truth from `from` on, and anything
 // that ended before the window start is dropped. Deduplicated by id.
@@ -2475,7 +2477,11 @@ class FrigateModernHassCard extends HTMLElement {
     if (same && prev.after <= after && prev.before >= before && Date.now() - prev.at < 5000) {
       return prev.list.filter(r => (r.end_time ?? r.start_time) > after && r.start_time < before);
     }
-    const incremental = same && prev.after <= after && before >= prev.before && after < prev.before;
+    // Every 30 minutes the whole window is fetched again anyway, so a segment
+    // Frigate added later than the overlap, or one it removed, does not stay
+    // wrong on a card that is left open on live for days.
+    const full = !same || !prev.fullAt || Date.now() - prev.fullAt > REC_FULL_S * 1000;
+    const incremental = !full && prev.after <= after && before >= prev.before && after < prev.before;
     const from = incremental ? Math.max(after, prev.before - REC_OVERLAP_S) : after;
     const key = `${cc.clientId}|${cc.cam}|${from}|${before}`;
     const inflight = this._recInflight = this._recInflight || new Map();
@@ -2488,7 +2494,8 @@ class FrigateModernHassCard extends HTMLElement {
     const fresh = await req;
     const list = Array.isArray(fresh) ? fresh : [];
     const merged = incremental ? mergeRecWindow(prev.list, list, after, from) : list;
-    cc.recWin = { cam: cc.cam, clientId: cc.clientId, after, before, list: merged, at: Date.now() };
+    cc.recWin = { cam: cc.cam, clientId: cc.clientId, after, before, list: merged, at: Date.now(),
+                  fullAt: incremental ? prev.fullAt : Date.now() };
     this._dbg(`recordings ${cc.cam}: ${incremental ? `last ${Math.round((before - from) / 60)} min` : 'whole window'}, ${list.length} fetched, ${merged.length} in window`);
     return merged;
   }

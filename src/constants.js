@@ -124,6 +124,8 @@ export function normSpan(span) {
 // the refetch reaches back this far rather than starting where the last fetch
 // ended.
 export const REC_OVERLAP_S = 300;
+// And every this often the whole window is fetched again regardless.
+export const REC_FULL_S = 1800;
 // The previous list plus a fresh fetch of [from, before]: segments from before
 // `from` are kept, the fresh fetch is the truth from `from` on, and anything
 // that ended before the window start is dropped. Deduplicated by id.
