@@ -7,7 +7,7 @@
  * always-visible compact latest event, camera entity picker in editor.
  * ---------------------------------------------------------------
  */
-const VERSION = '1.4.0-dev.7';
+const VERSION = '1.4.0-dev.8';
 const CARD_TAG = 'frigate-modern-hass-card';
 const DAY = 86400;
 // Smallest tile width the automatic grid will produce, in px. Below this a
@@ -134,6 +134,24 @@ function normSpan(span) {
   }
   if (span && typeof span === 'object') return { cols: clamp(span.cols), rows: clamp(span.rows) };
   return { cols: 1, rows: 1 };
+}
+// Recordings: when the live window moves on, only its newest stretch is fetched
+// again. Frigate can still add a segment some time after it was recorded, so
+// the refetch reaches back this far rather than starting where the last fetch
+// ended.
+const REC_OVERLAP_S = 300;
+// And every this often the whole window is fetched again regardless.
+const REC_FULL_S = 1800;
+// The previous list plus a fresh fetch of [from, before]: segments from before
+// `from` are kept, the fresh fetch is the truth from `from` on, and anything
+// that ended before the window start is dropped. Deduplicated by id.
+function mergeRecWindow(prev, fresh, after, from) {
+  const out = new Map();
+  for (const r of prev || []) {
+    if (r.start_time < from && (r.end_time ?? r.start_time) > after) out.set(r.id ?? `t${r.start_time}`, r);
+  }
+  for (const r of fresh || []) out.set(r.id ?? `t${r.start_time}`, r);
+  return [...out.values()];
 }
 function mkCamState() { return { clientId:'frigate', cam:'', events:[], recordings:[], reviews:[], kept:[], discovered:false }; }
 function camDisplayName(c) { return c.name || (c.entity||'').replace(/^camera\./,'').replace(/_/g,' '); }
@@ -615,7 +633,7 @@ class VideoRTC extends HTMLElement {
 
         /**
          * [config] Run stream only when browser page on the screen. Stop when user change browser
-         * tab or minimise browser windows.
+         * tab or minimize browser windows.
          * @type {boolean}
          */
         this.visibilityCheck = true;
@@ -719,12 +737,17 @@ class VideoRTC extends HTMLElement {
      * https://developer.chrome.com/blog/autoplay/
      */
     play() {
-        this.video.play().catch(() => {
-            if (!this.video.muted) {
+        this.video.play().catch(er => {
+            // The HTML spec requires NotAllowedError when autoplay is blocked.
+            // Some browsers (e.g. older Safari versions) may return AbortError,
+            // which can also indicate interrupted playback or a source change.
+            if (!this.video.muted && er.name === 'NotAllowedError') {
                 this.video.muted = true;
                 this.video.play().catch(er => {
                     console.warn(er);
                 });
+            } else {
+                console.warn(er);
             }
         });
     }
@@ -803,7 +826,7 @@ class VideoRTC extends HTMLElement {
 
         this.appendChild(this.video);
 
-        this.video.addEventListener('error', ev => {
+        this.video.addEventListener('error', () => {
             const err = this.video.error;
             // https://developer.mozilla.org/en-US/docs/Web/API/MediaError/code
             const MEDIA_ERRORS = {
@@ -869,10 +892,14 @@ class VideoRTC extends HTMLElement {
 
         this.connectTS = Date.now();
 
-        this.ws = new WebSocket(this.wsURL);
-        this.ws.binaryType = 'arraybuffer';
-        this.ws.addEventListener('open', () => this.onopen());
-        this.ws.addEventListener('close', () => this.onclose());
+        const ws = this.ws = new WebSocket(this.wsURL);
+        ws.binaryType = 'arraybuffer';
+        ws.addEventListener('open', () => {
+            if (this.ws === ws) this.onopen();
+        });
+        ws.addEventListener('close', () => {
+            if (this.ws === ws) this.onclose();
+        });
 
         return true;
     }
@@ -893,7 +920,7 @@ class VideoRTC extends HTMLElement {
             this.pc = null;
         }
 
-        this.video.src = '';
+        this.video.removeAttribute('src');
         this.video.srcObject = null;
     }
 
@@ -904,13 +931,15 @@ class VideoRTC extends HTMLElement {
         // CONNECTING => OPEN
         this.wsState = WebSocket.OPEN;
 
-        this.ws.addEventListener('message', ev => {
+        const ws = this.ws;
+        ws.addEventListener('message', ev => {
+            if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
             if (typeof ev.data === 'string') {
                 const msg = JSON.parse(ev.data);
                 for (const mode in this.onmessage) {
                     this.onmessage[mode](msg);
                 }
-            } else {
+            } else if (this.ondata) {
                 this.ondata(ev.data);
             }
         });
@@ -957,6 +986,17 @@ class VideoRTC extends HTMLElement {
     onclose() {
         if (this.wsState === WebSocket.CLOSED) return false;
 
+        // A pending peer connection can no longer receive signaling.
+        if (this.pc && this.pcState !== WebSocket.OPEN) {
+            const pc = this.pc;
+            this.pc = null;
+            this.pcState = WebSocket.CLOSED;
+            pc.getSenders().forEach(sender => {
+                if (sender.track) sender.track.stop();
+            });
+            pc.close();
+        }
+
         // CONNECTING, OPEN => CONNECTING
         this.wsState = WebSocket.CONNECTING;
         this.ws = null;
@@ -973,86 +1013,35 @@ class VideoRTC extends HTMLElement {
     }
 
     onmse() {
-        /** @type {MediaSource} */
-        let ms;
-
-        if ('ManagedMediaSource' in window) {
-            const MediaSource = window.ManagedMediaSource;
-
-            ms = new MediaSource();
-            ms.addEventListener('sourceopen', () => {
-                this.send({type: 'mse', value: this.codecs(MediaSource.isTypeSupported)});
-            }, {once: true});
-
-            this.video.disableRemotePlayback = true;
-            this.video.srcObject = ms;
-        } else {
-            ms = new MediaSource();
-            ms.addEventListener('sourceopen', () => {
-                URL.revokeObjectURL(this.video.src);
-                this.send({type: 'mse', value: this.codecs(MediaSource.isTypeSupported)});
-            }, {once: true});
-
-            this.video.src = URL.createObjectURL(ms);
-            this.video.srcObject = null;
-        }
+        const ws = this.ws;
+        const active = () => this.ws === ws && ws.readyState === WebSocket.OPEN;
+        const fail = e => {
+            if (!active()) return;
+            console.warn(e);
+            ws.close();
+        };
+        const mse = new VideoMSE(this.video, {
+            isActive: active,
+            isCurrent: handler => this.ondata === handler,
+            onOpen: () => this.send({type: 'mse', value: this.codecs(VideoMSE.isTypeSupported)}),
+            onError: fail,
+        });
 
         this.play();
-
         this.mseCodecs = '';
 
         this.onmessage['mse'] = msg => {
-            if (msg.type !== 'mse') return;
+            // The server replies with the negotiated MP4 MIME type and codecs.
+            if (msg.type !== 'mse' || !active() || !mse.isOpen) return;
 
             this.mseCodecs = msg.value;
 
-            const sb = ms.addSourceBuffer(msg.value);
-            sb.mode = 'segments'; // segments or sequence
-            sb.addEventListener('updateend', () => {
-                if (!sb.updating && bufLen > 0) {
-                    try {
-                        const data = buf.slice(0, bufLen);
-                        sb.appendBuffer(data);
-                        bufLen = 0;
-                    } catch (e) {
-                        // console.debug(e);
-                    }
-                }
-
-                if (!sb.updating && sb.buffered && sb.buffered.length) {
-                    const end = sb.buffered.end(sb.buffered.length - 1);
-                    const start = end - 5;
-                    const start0 = sb.buffered.start(0);
-                    if (start > start0) {
-                        sb.remove(start0, start);
-                        ms.setLiveSeekableRange(start, end);
-                    }
-                    if (this.video.currentTime < start) {
-                        this.video.currentTime = start;
-                    }
-                    const gap = end - this.video.currentTime;
-                    this.video.playbackRate = gap > 0.1 ? gap : 0.1;
-                    // console.debug('VideoRTC.buffered', gap, this.video.playbackRate, this.video.readyState);
-                }
-            });
-
-            const buf = new Uint8Array(2 * 1024 * 1024);
-            let bufLen = 0;
-
-            this.ondata = data => {
-                if (sb.updating || bufLen > 0) {
-                    const b = new Uint8Array(data);
-                    buf.set(b, bufLen);
-                    bufLen += b.byteLength;
-                    // console.debug('VideoRTC.buffer', b.byteLength, bufLen);
-                } else {
-                    try {
-                        sb.appendBuffer(data);
-                    } catch (e) {
-                        // console.debug(e);
-                    }
-                }
-            };
+            try {
+                mse.addSourceBuffer(msg.value);
+                this.ondata = mse.appendBuffer;
+            } catch (e) {
+                fail(e);
+            }
         };
     }
 
@@ -1060,6 +1049,7 @@ class VideoRTC extends HTMLElement {
         const pc = new RTCPeerConnection(this.pcConfig);
 
         pc.addEventListener('icecandidate', ev => {
+            if (this.pc !== pc) return;
             if (ev.candidate && this.mode.includes('webrtc/tcp') && ev.candidate.protocol === 'udp') return;
 
             const candidate = ev.candidate ? ev.candidate.toJSON().candidate : '';
@@ -1067,15 +1057,23 @@ class VideoRTC extends HTMLElement {
         });
 
         pc.addEventListener('connectionstatechange', () => {
+            if (this.pc !== pc) return;
             if (pc.connectionState === 'connected') {
                 const tracks = pc.getTransceivers()
                     .filter(tr => tr.currentDirection === 'recvonly') // skip inactive
                     .map(tr => tr.receiver.track);
                 /** @type {HTMLVideoElement} */
                 const video2 = document.createElement('video');
-                video2.addEventListener('loadeddata', () => this.onpcvideo(video2), {once: true});
+                video2.addEventListener('loadeddata', () => {
+                    if (this.pc === pc) this.onpcvideo(video2);
+                    else video2.srcObject = null;
+                }, {once: true});
                 video2.srcObject = new MediaStream(tracks);
             } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+                // release the microphone, a new one is requested on reconnect
+                pc.getSenders().forEach(sender => {
+                    if (sender.track) sender.track.stop();
+                });
                 pc.close(); // stop next events
 
                 this.pcState = WebSocket.CLOSED;
@@ -1106,7 +1104,9 @@ class VideoRTC extends HTMLElement {
         };
 
         this.createOffer(pc).then(offer => {
-            this.send({type: 'webrtc/offer', value: offer.sdp});
+            if (this.pc === pc && this.ws && this.ws.readyState === WebSocket.OPEN) {
+                this.send({type: 'webrtc/offer', value: offer.sdp});
+            }
         });
 
         this.pcState = WebSocket.CONNECTING;
@@ -1152,7 +1152,7 @@ class VideoRTC extends HTMLElement {
             const stream = video2.srcObject;
             if (stream.getVideoTracks().length > 0) {
                 // not the best, but a pretty simple way to check a codec
-                const isH265Supported =  this.pc.remoteDescription.sdp.includes('H265/90000');
+                const isH265Supported = this.pc.remoteDescription.sdp.includes('H265/90000');
                 rtcPriority += isH265Supported ? 0x240 : 0x220;
             }
             if (stream.getAudioTracks().length > 0) rtcPriority += 0x102;
@@ -1162,6 +1162,7 @@ class VideoRTC extends HTMLElement {
             if (this.mseCodecs.includes('mp4a.')) msePriority += 0x101;
 
             if (rtcPriority >= msePriority) {
+                this.video.playbackRate = 1;
                 this.video.srcObject = stream;
                 this.play();
 
@@ -1175,6 +1176,9 @@ class VideoRTC extends HTMLElement {
             } else {
                 this.pcState = WebSocket.CLOSED;
                 if (this.pc) {
+                    this.pc.getSenders().forEach(sender => {
+                        if (sender.track) sender.track.stop();
+                    });
                     this.pc.close();
                     this.pc = null;
                 }
@@ -1235,7 +1239,7 @@ class VideoRTC extends HTMLElement {
             video2.src = 'data:video/mp4;base64,' + VideoRTC.btoa(data);
         };
 
-        this.send({type: 'mp4', value: this.codecs(this.video.canPlayType)});
+        this.send({type: 'mp4', value: this.codecs(type => this.video.canPlayType(type))});
     }
 
     static btoa(buffer) {
@@ -1246,6 +1250,235 @@ class VideoRTC extends HTMLElement {
             binary += String.fromCharCode(bytes[i]);
         }
         return window.btoa(binary);
+    }
+}
+
+class VideoMSE {
+    /**
+     * Check whether the current browser supports a MIME type for MSE.
+     * @param {string} mimeType
+     * @returns {boolean}
+     */
+    static isTypeSupported(mimeType) {
+        return (window.ManagedMediaSource || window.MediaSource).isTypeSupported(mimeType);
+    }
+
+    /**
+     * @param {HTMLVideoElement} video
+     * @param {object} callbacks
+     * @param {() => boolean} callbacks.isActive
+     * @param {(handler: (data: ArrayBuffer) => void) => boolean} callbacks.isCurrent
+     * @param {() => void} callbacks.onOpen
+     * @param {(error: unknown) => void} callbacks.onError
+     * @param {number} [callbacks.maxPendingBytes=8388608]
+     */
+    constructor(video, {isActive, isCurrent, onOpen, onError, maxPendingBytes = 8 * 1024 * 1024}) {
+        this.video = video;
+        this.isActive = isActive;
+        this.isCurrent = isCurrent;
+        this.onError = onError;
+
+        this.sourceBuffer = null;
+        this.pending = [];
+        this.pendingBytes = 0;
+        this.maxPendingBytes = maxPendingBytes;
+        this.retry = null;
+
+        // ondata calls this as a plain function, so keep `this` bound to MSEPlayer.
+        this.appendBuffer = this.appendBuffer.bind(this);
+
+        const ua = window.navigator.userAgent;
+        this.webkit = /AppleWebKit/.test(ua) && !/(Chrome|Chromium|Edg|OPR)\//.test(ua);
+
+        /** @type {MediaSource} */
+        let ms;
+
+        if ('ManagedMediaSource' in window) {
+            ms = new window.ManagedMediaSource();
+            ms.addEventListener('sourceopen', () => {
+                if (isActive()) onOpen();
+            }, {once: true});
+
+            video.disableRemotePlayback = true;
+            video.srcObject = ms;
+        } else {
+            ms = new window.MediaSource();
+            const url = URL.createObjectURL(ms);
+            ms.addEventListener('sourceopen', () => {
+                URL.revokeObjectURL(url);
+                if (isActive()) onOpen();
+            }, {once: true});
+
+            video.src = url;
+            video.srcObject = null;
+        }
+
+        this.mediaSource = ms;
+
+        video.playbackRate = 1;
+    }
+
+    get isOpen() {
+        return this.mediaSource.readyState === 'open';
+    }
+
+    /**
+     * Add a source buffer for the negotiated stream MIME type.
+     * @param {string} mimeType
+     * @returns {SourceBuffer}
+     */
+    addSourceBuffer(mimeType) {
+        const sb = this.mediaSource.addSourceBuffer(mimeType);
+        // In segments mode, MSE uses timestamps from the fMP4 fragments.
+        sb.mode = 'segments';
+        this.sourceBuffer = sb;
+
+        // Safari's native controls show a live label for an unbounded stream.
+        if (this.webkit) this.mediaSource.duration = Infinity;
+
+        // Asynchronous parser errors also require a fresh MSE session.
+        sb.addEventListener('error', () => {
+            // The MediaSource may already be closed after a parser error.
+            if (this.isActive() && this.isCurrent(this.appendBuffer)) {
+                this.onError('MSE SourceBuffer error');
+            }
+        });
+
+        // Both appendBuffer() and remove() finish with updateend.
+        sb.addEventListener('updateend', () => {
+            // Another mode can replace the WebSocket data handler before updateend.
+            if (!this.isActive() || !this.isOpen || sb.updating || !this.isCurrent(this.appendBuffer)) return;
+
+            try {
+                if (this.retry) {
+                    const data = this.retry;
+                    this.retry = null;
+                    // Retry directly. The outer catch reconnects if it fails.
+                    sb.appendBuffer(data);
+                    return;
+                }
+
+                this.updatePlayback();
+
+                if (sb.updating || !this.pending.length) return;
+
+                // Batch queued fragments in one append, reusing the original
+                // WebSocket buffer when there is only one.
+                /** @type {ArrayBuffer|Uint8Array} */
+                let data = this.pending[0];
+                if (this.pending.length > 1) {
+                    data = new Uint8Array(this.pendingBytes);
+                    let offset = 0;
+                    for (const fragment of this.pending) {
+                        data.set(new Uint8Array(fragment), offset);
+                        offset += fragment.byteLength;
+                    }
+                }
+
+                this.pending = [];
+                this.pendingBytes = 0;
+                this.append(data);
+            } catch (e) {
+                this.onError(e);
+            }
+        });
+
+        return sb;
+    }
+
+    /**
+     * Append data to the source buffer for the negotiated stream.
+     * @param {ArrayBuffer|Uint8Array} data
+     */
+    appendBuffer(data) {
+        const sb = this.sourceBuffer;
+        if (!sb) throw new Error('MSE SourceBuffer is not set');
+
+        if (!this.isActive() || !this.isOpen || !data.byteLength) return;
+
+        // SourceBuffer operations are asynchronous and cannot overlap.
+        if (!sb.updating && !this.retry && !this.pending.length) {
+            try {
+                this.append(data);
+            } catch (e) {
+                this.onError(e);
+            }
+            return;
+        }
+
+        if (this.pendingBytes + data.byteLength > this.maxPendingBytes) {
+            this.onError('MSE pending fragment limit exceeded');
+            return;
+        }
+
+        this.pending.push(data);
+        this.pendingBytes += data.byteLength;
+    }
+
+    /** @param {ArrayBuffer|Uint8Array} data */
+    append(data) {
+        const sb = this.sourceBuffer;
+        try {
+            sb.appendBuffer(data);
+        } catch (e) {
+            if (e.name !== 'QuotaExceededError') throw e;
+
+            // Keep the same history margin as normal trimming, because
+            // removal can extend to the next keyframe.
+            const ranges = sb.buffered;
+            const cutoff = this.video.currentTime - 15;
+            if (!ranges.length || cutoff <= ranges.start(0)) throw e;
+
+            // Removal is asynchronous. Retry from its updateend event.
+            sb.remove(0, cutoff);
+            this.retry = data;
+        }
+    }
+
+    updatePlayback() {
+        const sb = this.sourceBuffer;
+        const ranges = sb.buffered;
+        if (!ranges.length) return;
+
+        const video = this.video;
+        const start = ranges.start(0);
+        const end = ranges.end(ranges.length - 1);
+        // Keep 15 seconds behind the playhead and roughly 30 seconds from the
+        // live edge during long pauses or lag. Removal can reach the next keyframe.
+        const cutoff = Math.max(end - 30, Math.min(end, video.currentTime) - 15);
+        // Trim in batches and let the next updateend resume appending.
+        if (cutoff > start + 5) {
+            sb.remove(start, cutoff);
+            return;
+        }
+
+        this.mediaSource.setLiveSeekableRange(start, end);
+        if (video.paused || video.seeking) return;
+
+        // Recover to an actual buffered range, including after a timestamp gap.
+        for (let i = 0; i < ranges.length; i++) {
+            if (video.currentTime < ranges.start(i)) {
+                video.currentTime = ranges.start(i);
+                break;
+            }
+            if (video.currentTime < ranges.end(i)) break;
+        }
+
+        const gap = end - video.currentTime;
+
+        // WebKit may stutter if playbackRate changes. Seek only when far behind.
+        if (this.webkit) {
+            if (gap > 5) {
+                video.currentTime = Math.max(ranges.start(ranges.length - 1), end - 1);
+            }
+            return;
+        }
+
+        if (gap > 2) {
+            video.playbackRate = 1.1;
+        } else if (gap < 1) {
+            video.playbackRate = 1;
+        }
     }
 }
 
@@ -1270,7 +1503,7 @@ class FrigateModernHassCard extends HTMLElement {
     this._eventsCollapsed = false; // wide layout only; narrow uses the browse toggle
     this._winEnd = 0; this._winStart = 0;
     this._loading = false; this._exhausted = false;
-    this._daysWithActivity = new Set();
+    this._calSummary = null; this._calSummaryAt = 0; // events/summary, fetched when the calendar opens
     this._filterLabel = 'all'; this._filterZone = 'all'; this._favOnly = false;
     this._calMonth = null;
     this._engine = null; this._unsub = null;
@@ -1454,7 +1687,6 @@ class FrigateModernHassCard extends HTMLElement {
     // tiles for bandwidth and connections.
     if (!startInGrid) await this._mountEngine();
     await this._loadWindow(true);
-    this._loadCalendar();
     this._subscribe();
     this._startRefresh();
     const shouldRotate = this._config.rotate_on_load || this._config.rotate_seconds > 0;
@@ -2749,8 +2981,7 @@ class FrigateModernHassCard extends HTMLElement {
       this._events = Array.isArray(ev)?ev:[];
     } catch(e) { console.error('[Frigate] events',e); }
     try {
-      const rec = await this._ws({ type:'frigate/recordings/get', instance_id:clientId, camera:cam, after, before });
-      this._recordings = Array.isArray(rec)?rec:[];
+      this._recordings = await this._fetchRecs(this._camCache[this._activeCam?.entity] || this._cc(), after, before);
     } catch(_) { this._recordings=[]; }
     const ent=this._activeCam?.entity;
     if (ent&&this._camCache[ent]) { this._camCache[ent].events=this._events; this._camCache[ent].recordings=this._recordings; }
@@ -2785,8 +3016,7 @@ class FrigateModernHassCard extends HTMLElement {
       ...all.map(async c => {
         const cc = this._camCache[c.entity];
         try {
-          const r = await this._ws({type:'frigate/recordings/get',instance_id:cc.clientId,camera:cc.cam,after,before});
-          recs.set(c.entity, Array.isArray(r) ? r : []);
+          recs.set(c.entity, await this._fetchRecs(cc, after, before));
         } catch(_) {}
       }),
     ]);
@@ -2795,6 +3025,43 @@ class FrigateModernHassCard extends HTMLElement {
     if (after !== this._winStart || before !== this._winEnd) return;
     for (const [ent, r] of recs) this._camCache[ent].recordings = r;
     if (this._eventsMode==='all') { this._renderList(); this._renderTimeline(); }
+  }
+
+  // Recordings for one camera and window. A list of a day's segments runs to
+  // megabytes, and the live window used to fetch all of it again on every
+  // refresh and every finished event, for each camera in the grid. When the
+  // window has only moved forward, the segments before its newest stretch are
+  // already here, so only that stretch is fetched (see REC_OVERLAP_S). Identical
+  // requests that overlap in time share one fetch: the single view and the grid
+  // both ask for the active camera.
+  async _fetchRecs(cc, after, before) {
+    const prev = cc.recWin;
+    const same = prev && prev.cam === cc.cam && prev.clientId === cc.clientId;
+    // Just fetched for this window (the grid asking right after the single view).
+    if (same && prev.after <= after && prev.before >= before && Date.now() - prev.at < 5000) {
+      return prev.list.filter(r => (r.end_time ?? r.start_time) > after && r.start_time < before);
+    }
+    // Every 30 minutes the whole window is fetched again anyway, so a segment
+    // Frigate added later than the overlap, or one it removed, does not stay
+    // wrong on a card that is left open on live for days.
+    const full = !same || !prev.fullAt || Date.now() - prev.fullAt > REC_FULL_S * 1000;
+    const incremental = !full && prev.after <= after && before >= prev.before && after < prev.before;
+    const from = incremental ? Math.max(after, prev.before - REC_OVERLAP_S) : after;
+    const key = `${cc.clientId}|${cc.cam}|${from}|${before}`;
+    const inflight = this._recInflight = this._recInflight || new Map();
+    let req = inflight.get(key);
+    if (!req) {
+      req = this._ws({ type:'frigate/recordings/get', instance_id:cc.clientId, camera:cc.cam, after:from, before })
+        .finally(() => inflight.delete(key));
+      inflight.set(key, req);
+    }
+    const fresh = await req;
+    const list = Array.isArray(fresh) ? fresh : [];
+    const merged = incremental ? mergeRecWindow(prev.list, list, after, from) : list;
+    cc.recWin = { cam: cc.cam, clientId: cc.clientId, after, before, list: merged, at: Date.now(),
+                  fullAt: incremental ? prev.fullAt : Date.now() };
+    this._dbg(`recordings ${cc.cam}: ${incremental ? `last ${Math.round((before - from) / 60)} min` : 'whole window'}, ${list.length} fetched, ${merged.length} in window`);
+    return merged;
   }
 
   async _loadKept() {
@@ -2815,8 +3082,12 @@ class FrigateModernHassCard extends HTMLElement {
   async _loadCalendar() {
     const {clientId,cam}=this._cc();
     try {
+      // The summary covers every camera and every day Frigate has kept, which
+      // can run to megabytes, and it only marks days in the calendar. So it is
+      // fetched when the calendar is opened, at most hourly, rather than every
+      // time the card starts.
       const sum=await this._ws({type:'frigate/events/summary',instance_id:clientId,timezone:this._tz()});
-      if(Array.isArray(sum)) this._daysWithActivity=new Set(sum.filter(s=>s.camera===cam&&s.day).map(s=>s.day));
+      if(Array.isArray(sum)) { this._calSummary=sum; this._calSummaryAt=Date.now(); }
     } catch(_) {}
   }
   _tz() { return this._hass?.config?.time_zone||Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC'; }
@@ -2881,7 +3152,7 @@ class FrigateModernHassCard extends HTMLElement {
               </div>
               <div class="filter-panel" id="filter-panel" style="display:none"></div>
               <div class="cal-panel" id="cal-panel" style="display:none"></div>
-              <div class="tl-track" id="tl-track" title="Drag · scroll=zoom · Shift+scroll=pan"><div class="tl-now"></div></div>
+              <div class="tl-track" id="tl-track" title="Tap to play · drag · scroll=zoom · Shift+scroll=pan"><div class="tl-now"></div></div>
               <div class="grp-panel" id="grp-panel" hidden></div>
               <div class="tl-labels" id="tl-labels"></div>
               <div class="legend" id="legend"></div>
@@ -3088,6 +3359,7 @@ class FrigateModernHassCard extends HTMLElement {
     const grp = e.target.closest('[data-grp-s]'); if (grp) return this._openGroup(grp);
     if (e.target.closest('[data-grp-close]')) return this._pickGroup(null);
     const tick = e.target.closest('[data-tick]');
+    if (!tick && e.target.closest('#tl-track')) { if (!this._tlMoved) this._playAtX(e.clientX); return; }
     if (tick) {
       this._pickGroup(null);
       return this._viewMode === 'grid' ? this._openInGridSlot(tick.dataset.tick) : this._open(tick.dataset.tick);
@@ -3453,8 +3725,8 @@ class FrigateModernHassCard extends HTMLElement {
   // A recording picked in grid view plays in its camera's tile, as a clip does.
   // It used to start in the single view player, hidden behind the grid. The
   // video's own controls seek; downloading stays in the single view.
-  async _openRecInGridSlot(row) {
-    const rs = +row.dataset.rs, re = +row.dataset.re, ci = +row.dataset.ci;
+  _openRecInGridSlot(row) { return this._openRecInGrid(+row.dataset.ci, +row.dataset.rs, +row.dataset.re); }
+  async _openRecInGrid(ci, rs, re) {
     const cam = this._config.cameras[ci], cc = cam && this._camCache[cam.entity];
     const slot = this.shadowRoot.querySelectorAll('#cam-grid .grid-slot:not(.placeholder)')[ci];
     if (!slot || !cc) return;
@@ -3469,6 +3741,32 @@ class FrigateModernHassCard extends HTMLElement {
         <button class="btn back grid-close-btn" data-restore-slot="${ci}" title="Back to live">${ICONS.back}<span>Live</span></button>`;
     this._playMedia(slot.querySelector('video'));
     this._fadeLabel(slot.querySelector('.grid-label'));
+  }
+  // Tap on the timeline: play the recording under the finger from that moment
+  // (#26). Single view plays the camera on screen. The grid has one band for
+  // all cameras, so it plays in the tile of a camera that recorded then,
+  // preferring the active one.
+  _playAtX(clientX) {
+    const track = this.shadowRoot.querySelector('#tl-track'); if (!track) return;
+    const rect = track.getBoundingClientRect(); if (!rect.width) return;
+    const span = this._winEnd - this._winStart;
+    const t = Math.round(this._winStart + span * Math.min(1, Math.max(0, (clientX - rect.left) / rect.width)));
+    // A few pixels either side still count, so a narrow block can be hit.
+    const slack = span / rect.width * 4;
+    const hit = recs => this._mergeRecs(recs || []).find(r => r.start_time - slack <= t && (r.end_time || r.start_time) + slack >= t);
+    if (this._viewMode === 'grid') {
+      const cams = this._config.cameras.map((c, ci) => ({ ci, r: hit(this._camCache[c.entity]?.recordings) })).filter(x => x.r);
+      const pick = cams.find(x => x.ci === this._activeCamIdx) || cams[0];
+      if (!pick) return this._toast(`No recording at ${this._time(t)}`, 1800);
+      const from = Math.max(pick.r.start_time, Math.min(t, (pick.r.end_time || t) - 1));
+      return this._openRecInGrid(pick.ci, from, pick.r.end_time || Math.floor(Date.now() / 1000));
+    }
+    const r = hit(this._recordings);
+    if (!r) return this._toast(`No recording at ${this._time(t)}`, 1800);
+    const end = r.end_time || Math.floor(Date.now() / 1000);
+    const from = Math.max(r.start_time, Math.min(t, end - 1));
+    this._showRecording(r.start_time, end, from > r.start_time ? from : null);
+    this._playInfo({ label: 'Recording', start_time: from });
   }
   _toggleRecSeek(row) {
     // Capture rs/re directly from this specific row's dataset — no shared state
@@ -3598,7 +3896,8 @@ class FrigateModernHassCard extends HTMLElement {
     clearTimeout(this._toastT); this._toastT=setTimeout(()=>{ t.style.display='none'; },ms);
   }
   _toggleFilter() { const p=this.shadowRoot.querySelector('#filter-panel'); const open=p.style.display==='none'; this.shadowRoot.querySelector('#cal-panel').style.display='none'; p.style.display=open?'block':'none'; if(open) this._renderFilter(); }
-  _toggleCal() { const p=this.shadowRoot.querySelector('#cal-panel'); const open=p.style.display==='none'; this.shadowRoot.querySelector('#filter-panel').style.display='none'; p.style.display=open?'block':'none'; if(open){ this._calMonth=this._calMonth||new Date(this._winEnd*1000); this._renderCal(); } }
+  _toggleCal() { const p=this.shadowRoot.querySelector('#cal-panel'); const open=p.style.display==='none'; this.shadowRoot.querySelector('#filter-panel').style.display='none'; p.style.display=open?'block':'none'; if(open){ this._calMonth=this._calMonth||new Date(this._winEnd*1000); this._renderCal();
+      if(!this._calSummary||Date.now()-this._calSummaryAt>3600e3) this._loadCalendar().then(()=>{ if(p.style.display!=='none') this._renderCal(); }); } }
 
   // ── calendar ──────────────────────────────────────────────
   _calNav(d) { const m=this._calMonth||new Date(); m.setMonth(m.getMonth()+d); this._calMonth=new Date(m); this._renderCal(); }
@@ -3610,12 +3909,16 @@ class FrigateModernHassCard extends HTMLElement {
   }
   _renderCal() {
     const p=this.shadowRoot.querySelector('#cal-panel'); if(!p) return;
+    // Days with activity for the camera on screen now, not the one the card
+    // started on.
+    const cam=this._cc().cam;
+    const active=new Set((this._calSummary||[]).filter(s=>s.camera===cam&&s.day).map(s=>s.day));
     const m=this._calMonth||new Date(); const y=m.getFullYear(),mo=m.getMonth();
     const first=new Date(y,mo,1); const startDow=(first.getDay()+6)%7; const days=new Date(y,mo+1,0).getDate();
     let cells=''; for(let i=0;i<startDow;i++) cells+='<span></span>';
     for(let d=1;d<=days;d++){
       const ds=`${y}-${String(mo+1).padStart(2,'0')}-${String(d).padStart(2,'0')}`;
-      cells+=`<button class="cday" data-cal-day="${ds}">${d}${this._daysWithActivity.has(ds)?'<i class="cdot"></i>':''}</button>`;
+      cells+=`<button class="cday" data-cal-day="${ds}">${d}${active.has(ds)?'<i class="cdot"></i>':''}</button>`;
     }
     p.innerHTML=`<div class="cal-head"><button data-cal-nav="-1">‹</button><b>${m.toLocaleDateString(this._timeFmt()[0],{month:'long',year:'numeric'})}</b><button data-cal-nav="1">›</button></div>
       <div class="cal-dow"><span>M</span><span>T</span><span>W</span><span>T</span><span>F</span><span>S</span><span>S</span></div>
@@ -3642,9 +3945,12 @@ class FrigateModernHassCard extends HTMLElement {
     // ever un-hovers, so the tile stayed framed.
     track.addEventListener('pointerover',e=>{if(e.pointerType!=='mouse')return;const t=e.target.closest('[data-cis]');this._hlTiles(t?t.dataset.cis:'');});
     track.addEventListener('pointerleave',()=>this._hlTiles(''));
-    const dn=x=>{drag=true;sx=x;sws=this._winStart;swe=this._winEnd;track.classList.add('grab');};
-    const mv=x=>{if(!drag)return;const w=track.clientWidth||1;const sp=swe-sws;const sh=Math.round((x-sx)/w*sp);let ns=sws-sh,ne=swe-sh;const now=Math.floor(Date.now()/1000);if(ne>now){const a=ne-now;ne-=a;ns-=a;}this._winStart=ns;this._winEnd=ne;this._renderTimeline();this._renderRange();};
-    const up=()=>{if(!drag)return;drag=false;track.classList.remove('grab');this._loadWindow(true);};
+    // A tap is not a drag: the window only starts to move once the pointer has
+    // gone a few pixels, so a tap on a recording plays it (_playAtX) instead
+    // of nudging the window and playing nothing (#26).
+    const dn=x=>{drag=true;sx=x;sws=this._winStart;swe=this._winEnd;this._tlMoved=false;track.classList.add('grab');};
+    const mv=x=>{if(!drag)return;if(!this._tlMoved&&Math.abs(x-sx)<5)return;this._tlMoved=true;const w=track.clientWidth||1;const sp=swe-sws;const sh=Math.round((x-sx)/w*sp);let ns=sws-sh,ne=swe-sh;const now=Math.floor(Date.now()/1000);if(ne>now){const a=ne-now;ne-=a;ns-=a;}this._winStart=ns;this._winEnd=ne;this._renderTimeline();this._renderRange();};
+    const up=()=>{if(!drag)return;drag=false;track.classList.remove('grab');if(this._tlMoved)this._loadWindow(true);};
     track.addEventListener('mousedown',e=>{e.preventDefault();dn(e.clientX);});
     window.addEventListener('mousemove',e=>mv(e.clientX));
     window.addEventListener('mouseup',up);
@@ -3662,8 +3968,9 @@ class FrigateModernHassCard extends HTMLElement {
         const midX=(e.touches[0].clientX+e.touches[1].clientX)/2;
         const frac=Math.min(1,Math.max(0,(midX-rect.left)/rect.width));
         const span=this._winEnd-this._winStart;
+        this._tlMoved=true; // a pinch is never a tap
         pinch={d0:gap(e.touches[0],e.touches[1])||1,span0:span,anchor:this._winStart+span*frac,frac};
-      } else { pinch=null; dn(e.touches[0].clientX); }
+      } else { pinch=null; this._tlMoved=false; dn(e.touches[0].clientX); }
     },{passive:true});
     track.addEventListener('touchmove',e=>{
       if(pinch&&e.touches.length===2){

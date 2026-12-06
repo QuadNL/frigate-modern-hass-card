@@ -7,7 +7,7 @@
  * always-visible compact latest event, camera entity picker in editor.
  * ---------------------------------------------------------------
  */
-export const VERSION = '1.4.0-dev.7';
+export const VERSION = '1.4.0-dev.8';
 export const CARD_TAG = 'frigate-modern-hass-card';
 export const DAY = 86400;
 // Smallest tile width the automatic grid will produce, in px. Below this a
@@ -134,6 +134,24 @@ export function normSpan(span) {
   }
   if (span && typeof span === 'object') return { cols: clamp(span.cols), rows: clamp(span.rows) };
   return { cols: 1, rows: 1 };
+}
+// Recordings: when the live window moves on, only its newest stretch is fetched
+// again. Frigate can still add a segment some time after it was recorded, so
+// the refetch reaches back this far rather than starting where the last fetch
+// ended.
+export const REC_OVERLAP_S = 300;
+// And every this often the whole window is fetched again regardless.
+export const REC_FULL_S = 1800;
+// The previous list plus a fresh fetch of [from, before]: segments from before
+// `from` are kept, the fresh fetch is the truth from `from` on, and anything
+// that ended before the window start is dropped. Deduplicated by id.
+export function mergeRecWindow(prev, fresh, after, from) {
+  const out = new Map();
+  for (const r of prev || []) {
+    if (r.start_time < from && (r.end_time ?? r.start_time) > after) out.set(r.id ?? `t${r.start_time}`, r);
+  }
+  for (const r of fresh || []) out.set(r.id ?? `t${r.start_time}`, r);
+  return [...out.values()];
 }
 export function mkCamState() { return { clientId:'frigate', cam:'', events:[], recordings:[], reviews:[], kept:[], discovered:false }; }
 export function camDisplayName(c) { return c.name || (c.entity||'').replace(/^camera\./,'').replace(/_/g,' '); }

@@ -1,6 +1,7 @@
 // card.js — main FrigateModernHassCard custom element
 import { VERSION, CARD_TAG, DAY, DEFAULT_ROTATE_S, ICONS, cap, parseWs,
-         labelColor, camSolid, isHex, REC_NEUTRAL, REC_GROUP, MIN_TILE_PX, PHONE_PX, PHONE_MIN_TILE_PX, PTZ_OVERLAY_MIN_PX, MENU_IS_NEW, REC_MAX_S, normSpan, findLayout, mkCamState, camDisplayName } from './constants.js';
+         labelColor, camSolid, isHex, REC_NEUTRAL, REC_GROUP, MIN_TILE_PX, PHONE_PX, PHONE_MIN_TILE_PX, PTZ_OVERLAY_MIN_PX, MENU_IS_NEW, REC_MAX_S, normSpan, findLayout, mkCamState, camDisplayName,
+         REC_OVERLAP_S, REC_FULL_S, mergeRecWindow } from './constants.js';
 import { STYLES } from './styles.js';
 
 export class FrigateModernHassCard extends HTMLElement {
@@ -20,7 +21,7 @@ export class FrigateModernHassCard extends HTMLElement {
     this._eventsCollapsed = false; // wide layout only; narrow uses the browse toggle
     this._winEnd = 0; this._winStart = 0;
     this._loading = false; this._exhausted = false;
-    this._daysWithActivity = new Set();
+    this._calSummary = null; this._calSummaryAt = 0; // events/summary, fetched when the calendar opens
     this._filterLabel = 'all'; this._filterZone = 'all'; this._favOnly = false;
     this._calMonth = null;
     this._engine = null; this._unsub = null;
@@ -204,7 +205,6 @@ export class FrigateModernHassCard extends HTMLElement {
     // tiles for bandwidth and connections.
     if (!startInGrid) await this._mountEngine();
     await this._loadWindow(true);
-    this._loadCalendar();
     this._subscribe();
     this._startRefresh();
     const shouldRotate = this._config.rotate_on_load || this._config.rotate_seconds > 0;
@@ -1499,8 +1499,7 @@ export class FrigateModernHassCard extends HTMLElement {
       this._events = Array.isArray(ev)?ev:[];
     } catch(e) { console.error('[Frigate] events',e); }
     try {
-      const rec = await this._ws({ type:'frigate/recordings/get', instance_id:clientId, camera:cam, after, before });
-      this._recordings = Array.isArray(rec)?rec:[];
+      this._recordings = await this._fetchRecs(this._camCache[this._activeCam?.entity] || this._cc(), after, before);
     } catch(_) { this._recordings=[]; }
     const ent=this._activeCam?.entity;
     if (ent&&this._camCache[ent]) { this._camCache[ent].events=this._events; this._camCache[ent].recordings=this._recordings; }
@@ -1535,8 +1534,7 @@ export class FrigateModernHassCard extends HTMLElement {
       ...all.map(async c => {
         const cc = this._camCache[c.entity];
         try {
-          const r = await this._ws({type:'frigate/recordings/get',instance_id:cc.clientId,camera:cc.cam,after,before});
-          recs.set(c.entity, Array.isArray(r) ? r : []);
+          recs.set(c.entity, await this._fetchRecs(cc, after, before));
         } catch(_) {}
       }),
     ]);
@@ -1545,6 +1543,43 @@ export class FrigateModernHassCard extends HTMLElement {
     if (after !== this._winStart || before !== this._winEnd) return;
     for (const [ent, r] of recs) this._camCache[ent].recordings = r;
     if (this._eventsMode==='all') { this._renderList(); this._renderTimeline(); }
+  }
+
+  // Recordings for one camera and window. A list of a day's segments runs to
+  // megabytes, and the live window used to fetch all of it again on every
+  // refresh and every finished event, for each camera in the grid. When the
+  // window has only moved forward, the segments before its newest stretch are
+  // already here, so only that stretch is fetched (see REC_OVERLAP_S). Identical
+  // requests that overlap in time share one fetch: the single view and the grid
+  // both ask for the active camera.
+  async _fetchRecs(cc, after, before) {
+    const prev = cc.recWin;
+    const same = prev && prev.cam === cc.cam && prev.clientId === cc.clientId;
+    // Just fetched for this window (the grid asking right after the single view).
+    if (same && prev.after <= after && prev.before >= before && Date.now() - prev.at < 5000) {
+      return prev.list.filter(r => (r.end_time ?? r.start_time) > after && r.start_time < before);
+    }
+    // Every 30 minutes the whole window is fetched again anyway, so a segment
+    // Frigate added later than the overlap, or one it removed, does not stay
+    // wrong on a card that is left open on live for days.
+    const full = !same || !prev.fullAt || Date.now() - prev.fullAt > REC_FULL_S * 1000;
+    const incremental = !full && prev.after <= after && before >= prev.before && after < prev.before;
+    const from = incremental ? Math.max(after, prev.before - REC_OVERLAP_S) : after;
+    const key = `${cc.clientId}|${cc.cam}|${from}|${before}`;
+    const inflight = this._recInflight = this._recInflight || new Map();
+    let req = inflight.get(key);
+    if (!req) {
+      req = this._ws({ type:'frigate/recordings/get', instance_id:cc.clientId, camera:cc.cam, after:from, before })
+        .finally(() => inflight.delete(key));
+      inflight.set(key, req);
+    }
+    const fresh = await req;
+    const list = Array.isArray(fresh) ? fresh : [];
+    const merged = incremental ? mergeRecWindow(prev.list, list, after, from) : list;
+    cc.recWin = { cam: cc.cam, clientId: cc.clientId, after, before, list: merged, at: Date.now(),
+                  fullAt: incremental ? prev.fullAt : Date.now() };
+    this._dbg(`recordings ${cc.cam}: ${incremental ? `last ${Math.round((before - from) / 60)} min` : 'whole window'}, ${list.length} fetched, ${merged.length} in window`);
+    return merged;
   }
 
   async _loadKept() {
@@ -1565,8 +1600,12 @@ export class FrigateModernHassCard extends HTMLElement {
   async _loadCalendar() {
     const {clientId,cam}=this._cc();
     try {
+      // The summary covers every camera and every day Frigate has kept, which
+      // can run to megabytes, and it only marks days in the calendar. So it is
+      // fetched when the calendar is opened, at most hourly, rather than every
+      // time the card starts.
       const sum=await this._ws({type:'frigate/events/summary',instance_id:clientId,timezone:this._tz()});
-      if(Array.isArray(sum)) this._daysWithActivity=new Set(sum.filter(s=>s.camera===cam&&s.day).map(s=>s.day));
+      if(Array.isArray(sum)) { this._calSummary=sum; this._calSummaryAt=Date.now(); }
     } catch(_) {}
   }
   _tz() { return this._hass?.config?.time_zone||Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC'; }
@@ -1631,7 +1670,7 @@ export class FrigateModernHassCard extends HTMLElement {
               </div>
               <div class="filter-panel" id="filter-panel" style="display:none"></div>
               <div class="cal-panel" id="cal-panel" style="display:none"></div>
-              <div class="tl-track" id="tl-track" title="Drag · scroll=zoom · Shift+scroll=pan"><div class="tl-now"></div></div>
+              <div class="tl-track" id="tl-track" title="Tap to play · drag · scroll=zoom · Shift+scroll=pan"><div class="tl-now"></div></div>
               <div class="grp-panel" id="grp-panel" hidden></div>
               <div class="tl-labels" id="tl-labels"></div>
               <div class="legend" id="legend"></div>
@@ -1838,6 +1877,7 @@ export class FrigateModernHassCard extends HTMLElement {
     const grp = e.target.closest('[data-grp-s]'); if (grp) return this._openGroup(grp);
     if (e.target.closest('[data-grp-close]')) return this._pickGroup(null);
     const tick = e.target.closest('[data-tick]');
+    if (!tick && e.target.closest('#tl-track')) { if (!this._tlMoved) this._playAtX(e.clientX); return; }
     if (tick) {
       this._pickGroup(null);
       return this._viewMode === 'grid' ? this._openInGridSlot(tick.dataset.tick) : this._open(tick.dataset.tick);
@@ -2203,8 +2243,8 @@ export class FrigateModernHassCard extends HTMLElement {
   // A recording picked in grid view plays in its camera's tile, as a clip does.
   // It used to start in the single view player, hidden behind the grid. The
   // video's own controls seek; downloading stays in the single view.
-  async _openRecInGridSlot(row) {
-    const rs = +row.dataset.rs, re = +row.dataset.re, ci = +row.dataset.ci;
+  _openRecInGridSlot(row) { return this._openRecInGrid(+row.dataset.ci, +row.dataset.rs, +row.dataset.re); }
+  async _openRecInGrid(ci, rs, re) {
     const cam = this._config.cameras[ci], cc = cam && this._camCache[cam.entity];
     const slot = this.shadowRoot.querySelectorAll('#cam-grid .grid-slot:not(.placeholder)')[ci];
     if (!slot || !cc) return;
@@ -2219,6 +2259,32 @@ export class FrigateModernHassCard extends HTMLElement {
         <button class="btn back grid-close-btn" data-restore-slot="${ci}" title="Back to live">${ICONS.back}<span>Live</span></button>`;
     this._playMedia(slot.querySelector('video'));
     this._fadeLabel(slot.querySelector('.grid-label'));
+  }
+  // Tap on the timeline: play the recording under the finger from that moment
+  // (#26). Single view plays the camera on screen. The grid has one band for
+  // all cameras, so it plays in the tile of a camera that recorded then,
+  // preferring the active one.
+  _playAtX(clientX) {
+    const track = this.shadowRoot.querySelector('#tl-track'); if (!track) return;
+    const rect = track.getBoundingClientRect(); if (!rect.width) return;
+    const span = this._winEnd - this._winStart;
+    const t = Math.round(this._winStart + span * Math.min(1, Math.max(0, (clientX - rect.left) / rect.width)));
+    // A few pixels either side still count, so a narrow block can be hit.
+    const slack = span / rect.width * 4;
+    const hit = recs => this._mergeRecs(recs || []).find(r => r.start_time - slack <= t && (r.end_time || r.start_time) + slack >= t);
+    if (this._viewMode === 'grid') {
+      const cams = this._config.cameras.map((c, ci) => ({ ci, r: hit(this._camCache[c.entity]?.recordings) })).filter(x => x.r);
+      const pick = cams.find(x => x.ci === this._activeCamIdx) || cams[0];
+      if (!pick) return this._toast(`No recording at ${this._time(t)}`, 1800);
+      const from = Math.max(pick.r.start_time, Math.min(t, (pick.r.end_time || t) - 1));
+      return this._openRecInGrid(pick.ci, from, pick.r.end_time || Math.floor(Date.now() / 1000));
+    }
+    const r = hit(this._recordings);
+    if (!r) return this._toast(`No recording at ${this._time(t)}`, 1800);
+    const end = r.end_time || Math.floor(Date.now() / 1000);
+    const from = Math.max(r.start_time, Math.min(t, end - 1));
+    this._showRecording(r.start_time, end, from > r.start_time ? from : null);
+    this._playInfo({ label: 'Recording', start_time: from });
   }
   _toggleRecSeek(row) {
     // Capture rs/re directly from this specific row's dataset — no shared state
@@ -2348,7 +2414,8 @@ export class FrigateModernHassCard extends HTMLElement {
     clearTimeout(this._toastT); this._toastT=setTimeout(()=>{ t.style.display='none'; },ms);
   }
   _toggleFilter() { const p=this.shadowRoot.querySelector('#filter-panel'); const open=p.style.display==='none'; this.shadowRoot.querySelector('#cal-panel').style.display='none'; p.style.display=open?'block':'none'; if(open) this._renderFilter(); }
-  _toggleCal() { const p=this.shadowRoot.querySelector('#cal-panel'); const open=p.style.display==='none'; this.shadowRoot.querySelector('#filter-panel').style.display='none'; p.style.display=open?'block':'none'; if(open){ this._calMonth=this._calMonth||new Date(this._winEnd*1000); this._renderCal(); } }
+  _toggleCal() { const p=this.shadowRoot.querySelector('#cal-panel'); const open=p.style.display==='none'; this.shadowRoot.querySelector('#filter-panel').style.display='none'; p.style.display=open?'block':'none'; if(open){ this._calMonth=this._calMonth||new Date(this._winEnd*1000); this._renderCal();
+      if(!this._calSummary||Date.now()-this._calSummaryAt>3600e3) this._loadCalendar().then(()=>{ if(p.style.display!=='none') this._renderCal(); }); } }
 
   // ── calendar ──────────────────────────────────────────────
   _calNav(d) { const m=this._calMonth||new Date(); m.setMonth(m.getMonth()+d); this._calMonth=new Date(m); this._renderCal(); }
@@ -2360,12 +2427,16 @@ export class FrigateModernHassCard extends HTMLElement {
   }
   _renderCal() {
     const p=this.shadowRoot.querySelector('#cal-panel'); if(!p) return;
+    // Days with activity for the camera on screen now, not the one the card
+    // started on.
+    const cam=this._cc().cam;
+    const active=new Set((this._calSummary||[]).filter(s=>s.camera===cam&&s.day).map(s=>s.day));
     const m=this._calMonth||new Date(); const y=m.getFullYear(),mo=m.getMonth();
     const first=new Date(y,mo,1); const startDow=(first.getDay()+6)%7; const days=new Date(y,mo+1,0).getDate();
     let cells=''; for(let i=0;i<startDow;i++) cells+='<span></span>';
     for(let d=1;d<=days;d++){
       const ds=`${y}-${String(mo+1).padStart(2,'0')}-${String(d).padStart(2,'0')}`;
-      cells+=`<button class="cday" data-cal-day="${ds}">${d}${this._daysWithActivity.has(ds)?'<i class="cdot"></i>':''}</button>`;
+      cells+=`<button class="cday" data-cal-day="${ds}">${d}${active.has(ds)?'<i class="cdot"></i>':''}</button>`;
     }
     p.innerHTML=`<div class="cal-head"><button data-cal-nav="-1">‹</button><b>${m.toLocaleDateString(this._timeFmt()[0],{month:'long',year:'numeric'})}</b><button data-cal-nav="1">›</button></div>
       <div class="cal-dow"><span>M</span><span>T</span><span>W</span><span>T</span><span>F</span><span>S</span><span>S</span></div>
@@ -2392,9 +2463,12 @@ export class FrigateModernHassCard extends HTMLElement {
     // ever un-hovers, so the tile stayed framed.
     track.addEventListener('pointerover',e=>{if(e.pointerType!=='mouse')return;const t=e.target.closest('[data-cis]');this._hlTiles(t?t.dataset.cis:'');});
     track.addEventListener('pointerleave',()=>this._hlTiles(''));
-    const dn=x=>{drag=true;sx=x;sws=this._winStart;swe=this._winEnd;track.classList.add('grab');};
-    const mv=x=>{if(!drag)return;const w=track.clientWidth||1;const sp=swe-sws;const sh=Math.round((x-sx)/w*sp);let ns=sws-sh,ne=swe-sh;const now=Math.floor(Date.now()/1000);if(ne>now){const a=ne-now;ne-=a;ns-=a;}this._winStart=ns;this._winEnd=ne;this._renderTimeline();this._renderRange();};
-    const up=()=>{if(!drag)return;drag=false;track.classList.remove('grab');this._loadWindow(true);};
+    // A tap is not a drag: the window only starts to move once the pointer has
+    // gone a few pixels, so a tap on a recording plays it (_playAtX) instead
+    // of nudging the window and playing nothing (#26).
+    const dn=x=>{drag=true;sx=x;sws=this._winStart;swe=this._winEnd;this._tlMoved=false;track.classList.add('grab');};
+    const mv=x=>{if(!drag)return;if(!this._tlMoved&&Math.abs(x-sx)<5)return;this._tlMoved=true;const w=track.clientWidth||1;const sp=swe-sws;const sh=Math.round((x-sx)/w*sp);let ns=sws-sh,ne=swe-sh;const now=Math.floor(Date.now()/1000);if(ne>now){const a=ne-now;ne-=a;ns-=a;}this._winStart=ns;this._winEnd=ne;this._renderTimeline();this._renderRange();};
+    const up=()=>{if(!drag)return;drag=false;track.classList.remove('grab');if(this._tlMoved)this._loadWindow(true);};
     track.addEventListener('mousedown',e=>{e.preventDefault();dn(e.clientX);});
     window.addEventListener('mousemove',e=>mv(e.clientX));
     window.addEventListener('mouseup',up);
@@ -2412,8 +2486,9 @@ export class FrigateModernHassCard extends HTMLElement {
         const midX=(e.touches[0].clientX+e.touches[1].clientX)/2;
         const frac=Math.min(1,Math.max(0,(midX-rect.left)/rect.width));
         const span=this._winEnd-this._winStart;
+        this._tlMoved=true; // a pinch is never a tap
         pinch={d0:gap(e.touches[0],e.touches[1])||1,span0:span,anchor:this._winStart+span*frac,frac};
-      } else { pinch=null; dn(e.touches[0].clientX); }
+      } else { pinch=null; this._tlMoved=false; dn(e.touches[0].clientX); }
     },{passive:true});
     track.addEventListener('touchmove',e=>{
       if(pinch&&e.touches.length===2){
